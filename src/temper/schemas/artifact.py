@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any, Self
 
 from pydantic import ConfigDict, Field, field_serializer, field_validator
 from temper.schemas.base import MSONableModel
+from temper.utils.file_hashing import file_sha256
 
 
 class LocalArtifactRef(MSONableModel):
@@ -64,19 +64,41 @@ class LocalArtifactRef(MSONableModel):
         local_path = Path(path).expanduser().resolve()
         if not local_path.is_file():
             raise ValueError(f"Local artifact does not exist: {local_path}.")
-        with local_path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = file_sha256(local_path)
         return cls(path=local_path, sha256=digest)
 
     @field_validator("path", mode="before")
     @classmethod
     def _load_monty_path(cls, value: Any) -> Any:
-        """Accept paths serialized by Monty encoders."""
+        """Accept paths serialized by Monty encoders.
+
+        Parameters
+        ----------
+        value : Any
+            Raw path value or Monty-serialized ``pathlib`` dictionary.
+
+        Returns
+        -------
+        Any
+            Extracted path string if ``value`` is a Monty ``pathlib``
+            dictionary, otherwise ``value`` unchanged.
+        """
         if isinstance(value, dict) and value.get("@module") == "pathlib":
             return value.get("string", value)
         return value
 
     @field_serializer("path")
     def _serialize_path(self, value: Path) -> str:
-        """Return the local path as a plain string."""
+        """Return the local path as a plain string.
+
+        Parameters
+        ----------
+        value : pathlib.Path
+            Local artifact path to serialize.
+
+        Returns
+        -------
+        str
+            String representation of ``value``.
+        """
         return str(value)

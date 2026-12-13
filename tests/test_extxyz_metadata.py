@@ -93,3 +93,35 @@ def test_mixed_stress_and_empty_datasets_are_rejected(tmp_path):
     path.write_text("")
     with pytest.raises(ValueError, match="empty"):
         TrainingUnit._dataset_has_stress(path)
+
+
+def test_extxyz_metadata_rejects_malformed_frames_and_empty_pbc(
+    tmp_path,
+) -> None:
+    """Reject negative counts, missing comments, short rows, and empty pbc."""
+    empty_pbc = tmp_path / "empty_pbc.extxyz"
+    empty_pbc.write_text(
+        '1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=0 pbc=""\n'
+        "H 0 0 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    frame = next(iter_extxyz_metadata(empty_pbc))
+    assert not frame.fully_periodic
+
+    negative_count = tmp_path / "negative.extxyz"
+    negative_count.write_text("-1\nenergy=0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-negative"):
+        list(iter_extxyz_metadata(negative_count))
+
+    missing_comment = tmp_path / "missing_comment.extxyz"
+    missing_comment.write_text("1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing comment line"):
+        list(iter_extxyz_metadata(missing_comment))
+
+    short_row = tmp_path / "short_row.extxyz"
+    short_row.write_text(
+        "1\nProperties=pos:R:3:species:S:1 energy=0\n0 0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Malformed atom row"):
+        list(iter_extxyz_metadata(short_row, read_symbols=True))
