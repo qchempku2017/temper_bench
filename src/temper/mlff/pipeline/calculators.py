@@ -60,30 +60,29 @@ def build_calculator(
     """
     from temper.utils.cuda import torch_device, require_cuda
 
-    family = identifier
     parameters = deepcopy(parameters)
     model = str(model)
-    if family in {"dpa4", "dpa4c"}:
+    if identifier in {"dpa4", "dpa4c"}:
         os.environ["DEVICE"] = torch_device()
         from deepmd.calculator import DP
 
         return DP(model=model, **parameters)
-    if family == "mace":
+    if identifier == "mace":
         from mace.calculators import MACECalculator
 
         parameters["device"] = torch_device()
         return MACECalculator(model_paths=[model], **parameters)
-    if family == "mattersim":
+    if identifier == "mattersim":
         from mattersim.forcefield import MatterSimCalculator
 
         parameters["device"] = torch_device()
         return MatterSimCalculator(load_path=model, **parameters)
-    if family == "sevennet":
+    if identifier == "sevennet":
         from sevenn.calculator import SevenNetCalculator
 
         parameters["device"] = torch_device()
         return SevenNetCalculator(model=model, **parameters)
-    if family == "nep89":
+    if identifier == "nep89":
         require_cuda()
         if shutil.which("gpumd") is None:
             raise RuntimeError("NEP evaluation requires the gpumd executable.")
@@ -91,4 +90,4 @@ def build_calculator(
 
         parameters.setdefault("gpu_identifier_index", None)
         return GPUNEP(model, **parameters)
-    raise ValueError(f"Unsupported MLFF type {family!r}.")
+    raise ValueError(f"Unsupported MLFF type {identifier!r}.")

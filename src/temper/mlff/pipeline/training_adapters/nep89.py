@@ -15,7 +15,33 @@ from temper.mlff.pipeline.training_adapters.base import BaseMLFFAdapter
 
 def _nep_architecture(path: Path) -> tuple[list[str], set[str]]:
     """Translate a GPUMD NEP4 header into TorchNEP ``nep.in`` lines
-    (architecture-relevant sections)."""
+    (architecture-relevant sections).
+
+    Parameters
+    ----------
+    path : Path
+        Path to the pretrained GPUMD ``nep.txt`` model file.
+
+    Returns
+    -------
+    tuple[list[str], set[str]]
+        A two-element tuple ``(lines, symbols)`` where ``lines`` are the
+        TorchNEP ``nep.in`` architecture lines (``version 4``, ``type``,
+        optional ``zbl`` and ``use_typewise_cutoff_zbl``, ``cutoff``,
+        ``n_max``, ``basis_size``, ``l_max``, and ``neuron``) and
+        ``symbols`` is the set of chemical element symbols covered by
+        the pretrained model.
+
+    Raises
+    ------
+    ValueError
+        If the header does not describe a valid ``nep4`` or
+        ``nep4_zbl`` model, has mismatched or invalid element symbols,
+        has ZBL cutoffs incompatible with TorchNEP, or contains invalid
+        cutoff/descriptor/network values.
+    OSError
+        If ``path`` cannot be read.
+    """
     with path.open(encoding="utf-8") as stream:
         rows = [stream.readline().split() for _ in range(7)]
 
@@ -45,6 +71,28 @@ def _nep_architecture(path: Path) -> tuple[list[str], set[str]]:
     cursor = 1
 
     def take(name: str, minimum_values: int) -> list[str]:
+        """Consume the next NEP header line and verify its keyword and
+        length.
+
+        Parameters
+        ----------
+        name : str
+            Expected case-insensitive keyword at the start of the line.
+        minimum_values : int
+            Minimum number of whitespace-separated values required after
+            ``name``.
+
+        Returns
+        -------
+        list[str]
+            Tokens following the keyword on the consumed header line.
+
+        Raises
+        ------
+        ValueError
+            If the current line is missing, does not start with
+            ``name``, or has fewer than ``minimum_values`` tokens.
+        """
         nonlocal cursor
         row = rows[cursor] if cursor < len(rows) else []
         cursor += 1
@@ -125,7 +173,21 @@ def _nep_architecture(path: Path) -> tuple[list[str], set[str]]:
 
 
 def _parameter_line(key: str, value: str | int | float | bool) -> str:
-    """Render one scalar TorchNEP hyperparameter."""
+    """Render one scalar TorchNEP hyperparameter.
+
+    Parameters
+    ----------
+    key : str
+        TorchNEP ``nep.in`` parameter name.
+    value : str, int, float, or bool
+        Scalar parameter value. Booleans are converted to ``0`` or
+        ``1``.
+
+    Returns
+    -------
+    str
+        Single ``"<key> <value>"`` line for ``nep.in``.
+    """
     if isinstance(value, bool):
         value = int(value)
     return f"{key} {value}"
@@ -133,12 +195,40 @@ def _parameter_line(key: str, value: str | int | float | bool) -> str:
 
 @BaseMLFFAdapter.register(name="nep89")
 class NEP89Adapter(BaseMLFFAdapter):
-    """Prepare TorchNEP 1.0.2 and calorine 3.5 bundles."""
+    """Prepare TorchNEP 1.0.2 and calorine 4.1 bundles.
+
+    Parameters
+    ----------
+    bundle : MLFFTrainBundle
+        Loaded NEP-89 bundle with a populated ``files`` mapping.
+    root : Path
+        Absolute directory containing ``bundle.json`` and copied inputs.
+    """
 
     def _check_chemical_symbols(self, model_symbols: set[str]) -> None:
         """Require periodic data whose species are covered by the
-        pretrained model."""
-        assert self.training_unit.train_set is not None
+        pretrained model.
+
+        Parameters
+        ----------
+        model_symbols : set[str]
+            Chemical element symbols supported by the pretrained NEP
+            model header.
+
+        Raises
+        ------
+        ValueError
+            If any frame in the training or validation dataset is not
+            fully 3D periodic or contains an element symbol absent from
+            ``model_symbols``.
+        OSError
+            If a packaged training or validation extxyz file cannot be
+            read.
+        """
+        if self.training_unit.train_set is None:
+            raise ValueError(
+                "NEP-89 fine-tuning requires a training dataset."
+            )
         filenames = [self.input_path("train")]
         if self.training_unit.val_set is not None:
             filenames.append(self.input_path("validation"))
@@ -169,12 +259,29 @@ class NEP89Adapter(BaseMLFFAdapter):
         The pretrained header determines species and network dimensions.
         Dataset species must be covered, periodicity must be complete,
         and validation data is required for monitoring training losses.
+
+        Parameters
+        ----------
+        training_stress : bool
+            Whether the training dataset includes stress labels. When
+            ``False``, ``lambda_v`` and ``stage2_lambda_v`` are set to
+            ``0.0``.
+
+        Returns
+        -------
+        dict[str, str]
+            Mapping from the bundle-relative ``nep.in`` path to its text
+            contents.
+
+        Raises
+        ------
+        ValueError
+            If the pretrained ``nep.txt`` header is invalid, or dataset
+            frames are non-periodic or contain unsupported elements.
+        OSError
+            If the pretrained model or packaged dataset files cannot be
+            read.
         """
-        if self.training_unit.val_set is None:
-            raise ValueError(
-                "NEP-89 fine-tuning requires a validation dataset."
-            )
-        assert self.files is not None
         model_path = self.root / self.files.pretrained_model
         architecture, model_symbols = _nep_architecture(model_path)
 
@@ -189,13 +296,27 @@ class NEP89Adapter(BaseMLFFAdapter):
             parameters["lambda_v"] = 0.0
             parameters["stage2_lambda_v"] = 0.0
         lines = architecture + [
-            _parameter_line(key, value) for key, value in parameters.items()
+            _parameter_line(key, value)
+            for key, value in parameters.items()
+            if value is not None
         ]
         return {self.input_path("config"): "\n".join(lines) + "\n"}
 
     def _training_commands(self, training_stress: bool) -> tuple[str, ...]:
         """Return no shell commands: TorchNEP is called through its Python
-        API."""
+        API.
+
+        Parameters
+        ----------
+        training_stress : bool
+            Whether the training dataset includes stress labels.
+
+        Returns
+        -------
+        tuple[str, ...]
+            Empty tuple because ``NEP89Adapter.train`` invokes
+            ``torchnep.train_nep`` directly in Python.
+        """
         return ()
 
     def train(self) -> None:
@@ -210,8 +331,8 @@ class NEP89Adapter(BaseMLFFAdapter):
         Raises
         ------
         RuntimeError
-            If the loss history does not reach the configured epoch
-            count.
+            If the loss history is malformed or does not reach the
+            configured epoch count.
         OSError
             If the final model or loss history cannot be read or copied.
         """
@@ -219,7 +340,6 @@ class NEP89Adapter(BaseMLFFAdapter):
 
         output = self.root / self.output_path("native_outputs")
         log_path = self.root / self.output_path("training_log")
-        assert self.files is not None
         with log_path.open("w", encoding="utf-8") as log:
             with redirect_stdout(log), redirect_stderr(log):
                 train_nep(
@@ -238,12 +358,22 @@ class NEP89Adapter(BaseMLFFAdapter):
                 )
         rows = [
             line.split()
-            for line in (output / "loss.out").read_text().splitlines()
+            for line in (output / "loss.out").read_text(
+                encoding="utf-8"
+            ).splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         ]
-        if not rows or int(rows[-1][0]) != int(
-            (self.spec.training_parameters or {})["epoch"]
-        ):
+        if not rows:
+            raise RuntimeError(
+                "NEP did not complete the configured final epoch."
+            )
+        try:
+            last_epoch = int(rows[-1][0])
+        except ValueError as error:
+            raise RuntimeError(
+                "NEP loss.out ended with a non-integer epoch entry."
+            ) from error
+        if last_epoch != int((self.spec.training_parameters or {})["epoch"]):
             raise RuntimeError(
                 "NEP did not complete the configured final epoch."
             )

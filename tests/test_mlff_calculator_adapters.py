@@ -90,16 +90,10 @@ def test_sevennet_uses_cuda(monkeypatch) -> None:
 
 def test_mace_resolves_device_on_runner(monkeypatch) -> None:
     calls = []
-    runtime_device = ModuleType("temper.utils.cuda")
-    runtime_device.torch_device = lambda: "cuda"
-    runtime_device.require_cuda = lambda: None
     package = ModuleType("mace")
     calculators = ModuleType("mace.calculators")
     calculators.MACECalculator = (
         lambda **kwargs: calls.append(kwargs) or "mace"
-    )
-    monkeypatch.setitem(
-        sys.modules, "temper.utils.cuda", runtime_device
     )
     monkeypatch.setitem(sys.modules, "mace", package)
     monkeypatch.setitem(sys.modules, "mace.calculators", calculators)
@@ -120,9 +114,6 @@ def test_mace_resolves_device_on_runner(monkeypatch) -> None:
 
 def test_nep_prefers_gpu_only_with_cuda_and_gpumd(monkeypatch) -> None:
     calls = []
-    runtime_device = ModuleType("temper.utils.cuda")
-    runtime_device.require_cuda = lambda: None
-    runtime_device.torch_device = lambda: "cuda"
     calorine = ModuleType("calorine")
     calculators = ModuleType("calorine.calculators")
     calculators.GPUNEP = (
@@ -130,9 +121,6 @@ def test_nep_prefers_gpu_only_with_cuda_and_gpumd(monkeypatch) -> None:
     )
     calculators.CPUNEP = (
         lambda *args, **kwargs: calls.append(("cpu", args, kwargs)) or "cpu"
-    )
-    monkeypatch.setitem(
-        sys.modules, "temper.utils.cuda", runtime_device
     )
     monkeypatch.setitem(sys.modules, "calorine", calorine)
     monkeypatch.setitem(sys.modules, "calorine.calculators", calculators)
