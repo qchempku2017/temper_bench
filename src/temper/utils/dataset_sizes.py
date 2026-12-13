@@ -50,17 +50,32 @@ def get_requested_train_sizes_from_ratios(
     Raises
     ------
     ValueError
-        If the ratio list is empty, a ratio is outside (0, 1), or a resulting
-        frame count is nonpositive after rounding and any rescaling.
+        If the ratio list is empty, a ratio is non-finite or outside (0, 1),
+        or a resulting frame count is nonpositive after rounding and any
+        rescaling.
     """
+    if trainval_pool_size <= 0:
+        raise ValueError(
+            f"trainval_pool_size must be positive, got {trainval_pool_size}."
+        )
+    if max_train_size <= 0:
+        raise ValueError(
+            f"max_train_size must be positive, got {max_train_size}."
+        )
     if requested_train_ratios is None:
         requested_train_ratios = DEFAULT_TRAIN_RATIOS
+    if len(requested_train_ratios) == 0:
+        raise ValueError("requested_train_ratios must not be empty.")
 
-    ratios = np.sort(requested_train_ratios)
+    ratios = np.sort(np.asarray(requested_train_ratios, dtype=float))
 
-    if np.any(ratios <= 0.0) or np.any(ratios >= 1.0):
+    if (
+        not np.all(np.isfinite(ratios))
+        or np.any(ratios <= 0.0)
+        or np.any(ratios >= 1.0)
+    ):
         raise ValueError(
-            "requested_train_ratios must be in (0, 1), "
+            "requested_train_ratios must be finite values in (0, 1), "
             f"got {requested_train_ratios}."
         )
 

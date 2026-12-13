@@ -79,3 +79,15 @@ values are consumed.
 
 MLFF directory defaults are captured in `bundle.json` when packaging. Remote
 runtimes use that stored layout rather than their own environment defaults.
+
+## Metric analysis and planar detection defaults
+
+These constants define built-in defaults for metric selection and planar
+geometry classification (see [Computing metrics](metrics.md)); they are fixed
+constants rather than environment-configurable variables:
+
+| Constant | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `DEFAULT_METRIC_NAMES` | `tuple[str, ...]` | `("energy_errors", "evaluation_time_per_atom", "force_errors", "stress_errors", "training_time_per_atom")` | Default metrics selected for each source dataset when `required_metric_names` is omitted or null. |
+| `DEFAULT_PLANE_CUTOFF_ANGSTROM` | `float` | `3.0` | Distance threshold in Å for classifying atoms as near a detected surface or interface plane. |
+| `DEFAULT_MINIMUM_VACUUM_ANGSTROM` | `float` | `6.0` | Minimum empty projection gap in Å required to detect a slab surface termination. |

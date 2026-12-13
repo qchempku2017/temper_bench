@@ -1,20 +1,24 @@
-"""Environment-configurable defaults used by TEMPER.
+"""Default configuration values and constants used by TEMPER.
 
-All values are read once, when this module is imported.
+Environment-backed defaults are read once when this module is imported; metric
+and planar-detection constants at the end of this module are fixed built-in
+defaults.
 """
 
 from __future__ import annotations
 
+import math
 import os
-from pathlib import PurePosixPath, PureWindowsPath
+from temper.utils.file_paths import validate_submit_relative_path
 
 
 def _env_float(name: str, default: float) -> float:
-    """Read ``name`` as a float, falling back to ``default``.
+    """Read ``name`` as a finite float, falling back to ``default``.
 
     An unset, empty, or whitespace-only variable falls back to
-    ``default``. A non-empty value is parsed with :func:`float`; an
-    unparseable value raises a ``ValueError`` naming the variable.
+    ``default``. A non-empty value is parsed with :func:`float` and must be
+    finite; an unparseable or non-finite value raises a ``ValueError``
+    naming the variable.
 
     Parameters
     ----------
@@ -26,23 +30,29 @@ def _env_float(name: str, default: float) -> float:
     Returns
     -------
     float
-        The parsed value.
+        The parsed finite value.
 
     Raises
     ------
     ValueError
         If the variable is set to a non-empty value that cannot be
-        parsed as a float.
+        parsed as a finite float (including ``NaN`` and infinities).
     """
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError as exc:
         raise ValueError(
             f"Environment variable {name!r} must be a float, got {raw!r}."
         ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            f"Environment variable {name!r} must be a finite float, got "
+            f"{raw!r}."
+        )
+    return value
 
 
 def _env_int(name: str, default: int) -> int:
@@ -81,29 +91,90 @@ def _env_int(name: str, default: int) -> int:
         ) from exc
 
 
-def _env_submit_directory(name: str, default: str) -> str:
-    """Read and validate one submit-relative directory setting."""
-    value = os.environ.get(name, default)
-    if not value or "\\" in value:
+def _env_float_list(name: str, default: list[float]) -> list[float]:
+    """Read ``name`` as a comma-separated list of finite floats, falling back to ``default``.
+
+    An unset, empty, or whitespace-only variable falls back to a copy of
+    ``default``. A non-empty value is split on commas and each non-empty entry
+    is parsed with :func:`float` and verified to be finite.
+
+    Parameters
+    ----------
+    name : str
+        Name of the environment variable.
+    default : list[float]
+        Fallback list of floats when the variable is unset or empty.
+
+    Returns
+    -------
+    list[float]
+        The parsed list of finite floating-point values.
+
+    Raises
+    ------
+    ValueError
+        If the variable is set to a non-empty value whose comma-separated
+        entries are all empty or contain a token that cannot be parsed as a
+        finite float (including ``NaN`` and infinities).
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    tokens = [token.strip() for token in raw.split(",") if token.strip()]
+    if not tokens:
         raise ValueError(
-            f"Environment variable {name!r} must be a non-empty relative "
-            "POSIX directory, got {value!r}."
+            f"Environment variable {name!r} must contain at least one float,"
+            f" got {raw!r}."
         )
-    posix = PurePosixPath(value)
-    windows = PureWindowsPath(value)
-    if (
-        posix.is_absolute()
-        or windows.is_absolute()
-        or windows.drive
-        or not posix.parts
-        or any(part in {"", ".", ".."} for part in posix.parts)
-        or str(posix) != value
-    ):
+    try:
+        values = [float(token) for token in tokens]
+    except ValueError as exc:
+        raise ValueError(
+            f"Environment variable {name!r} must be a comma-separated list of"
+            f" floats, got {raw!r}."
+        ) from exc
+    if any(not math.isfinite(value) for value in values):
+        raise ValueError(
+            f"Environment variable {name!r} must contain only finite floats,"
+            f" got {raw!r}."
+        )
+    return values
+
+
+def _env_submit_directory(name: str, default: str) -> str:
+    """Read and validate one submit-relative directory setting.
+
+    Parameters
+    ----------
+    name : str
+        Name of the environment variable configuring the submit directory.
+    default : str
+        Fallback relative POSIX directory path when ``name`` is unset.
+
+    Returns
+    -------
+    str
+        Validated normalized relative POSIX directory path.
+
+    Raises
+    ------
+    TypeError
+        If the resolved value is not a string.
+    ValueError
+        If the value is empty, absolute, drive-qualified, uses backslashes, or
+        contains empty, current-directory, parent-directory, or unnormalized
+        path segments.
+    """
+    value = os.environ.get(name, default)
+    try:
+        return validate_submit_relative_path(
+            value, label=f"Environment variable {name!r}"
+        )
+    except ValueError as exc:
         raise ValueError(
             f"Environment variable {name!r} must be a normalized relative "
             f"POSIX directory, got {value!r}."
-        )
-    return value
+        ) from exc
 
 
 ##################################
@@ -173,25 +244,23 @@ DEFAULT_MLFF_TESTING_OUTPUTS_DIR: str = _env_submit_directory(
 DEFAULT_TEST_RATIO: float = _env_float("DEFAULT_TEST_RATIO", 0.2)
 # Default ratios of training set size to train + val dataset size.
 _DEFAULT_TRAIN_RATIOS: list[float] = [0.1, 0.2, 0.4, 0.6, 0.8, 0.9]
-_raw_train_ratios = os.environ.get("DEFAULT_TRAIN_RATIOS")
-if _raw_train_ratios is None or not _raw_train_ratios.strip():
-    DEFAULT_TRAIN_RATIOS: list[float] = _DEFAULT_TRAIN_RATIOS
-else:
-    DEFAULT_TRAIN_RATIOS = [
-        float(ratio.strip())
-        for ratio in _raw_train_ratios.split(",")
-        if ratio.strip()
-    ]
+DEFAULT_TRAIN_RATIOS: list[float] = _env_float_list(
+    "DEFAULT_TRAIN_RATIOS", _DEFAULT_TRAIN_RATIOS
+)
 # Default maximum number of training data points. If maximum training
 # set exceeds this,
 #  the training set ratios will be scaled down proportionally.
 DEFAULT_MAX_N_TRAIN: int = _env_int("DEFAULT_MAX_N_TRAIN", 3000)
-# Default maximum number of test data points. If maximum test set
-# exceeds this,
-#  the test set ratio will be scaled down proportionally.
-#  Cross test sets will also not exceed this size.
+# Default number of independent repeated splits per group.
 DEFAULT_SPLIT_REPEATS: int = _env_int("DEFAULT_SPLIT_REPEATS", 3)
 
+
+# Default analyses for an individual source dataset and distances for planar systems.
+DEFAULT_METRIC_NAMES: tuple[str, ...] = (
+    "energy_errors", "evaluation_time_per_atom", "force_errors", "stress_errors", "training_time_per_atom",
+)
+DEFAULT_PLANE_CUTOFF_ANGSTROM: float = 3.0
+DEFAULT_MINIMUM_VACUUM_ANGSTROM: float = 6.0
 
 __all__ = [
     "DEFAULT_BUNDLE_WRITE_ROOT",
@@ -199,17 +268,20 @@ __all__ = [
     "DEFAULT_GROUPED_DOMAIN_FILE",
     "DEFAULT_MAX_N_TRAIN",
     "DEFAULT_METADATA_FILE",
-    "DEFAULT_MLFF_TRAINING_OUTPUTS_DIR",
-    "DEFAULT_MLFF_TESTING_INPUTS_DIR",
+    "DEFAULT_METRIC_NAMES",
+    "DEFAULT_MINIMUM_VACUUM_ANGSTROM",
     "DEFAULT_MLFF_MODELS_DIR",
-    "DEFAULT_MLFF_TESTING_OUTPUTS_DIR",
     "DEFAULT_MLFF_PRETRAINED_MODELS_DIR",
+    "DEFAULT_MLFF_TESTING_INPUTS_DIR",
+    "DEFAULT_MLFF_TESTING_OUTPUTS_DIR",
     "DEFAULT_MLFF_TRAINING_INPUTS_DIR",
+    "DEFAULT_MLFF_TRAINING_OUTPUTS_DIR",
+    "DEFAULT_PLANE_CUTOFF_ANGSTROM",
     "DEFAULT_SPLIT_CONFIG_FILE",
     "DEFAULT_SPLIT_GROUPS_FILE",
     "DEFAULT_SPLIT_REPEATS",
     "DEFAULT_SPLIT_RESULTS_DIR",
     "DEFAULT_TEST_RATIO",
-    "DEFAULT_TRAIN_RATIOS",
     "DEFAULT_TRAINING_UNITS_FILE",
+    "DEFAULT_TRAIN_RATIOS",
 ]
