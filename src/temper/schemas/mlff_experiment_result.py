@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from ase import Atoms
-import numpy as np
-from numpy.typing import NDArray
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from temper.schemas.base import MSONableModel
+from temper.schemas.base import DomainName, MSONableModel
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.utils.file_paths import validate_submit_relative_path
+
+if TYPE_CHECKING:
+    from ase import Atoms
+    import numpy as np
+    from numpy.typing import NDArray
 
 Checksum = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 ExperimentStatus = Literal["prepared", "running", "completed", "failed"]
@@ -38,8 +40,12 @@ class MLFFEvaluationManifest(MSONableModel):
 
     Attributes
     ----------
+    dataset_role : {'train', 'test'}
+        Whether this file contains fitted frames or held-out evaluation frames.
+    source_group_name : str
+        Group that supplied this dataset, including the other group in a cross-test.
     dataset_id : str
-        Original test filename, such as test_own.extxyz, identifying the dataset.
+        Original exported filename identifying the dataset within its role.
     source_filename, source_domain : str
         Unchanged exported filename and original domain. Named datasets remain
         separate even when their bytes are identical.
@@ -67,13 +73,20 @@ class MLFFEvaluationManifest(MSONableModel):
     wall_time_seconds : float or None
         Elapsed evaluation time, from reading the dataset through computing
         predictions and assembling arrays. Excludes NPZ writing and calculator
-        construction. None means evaluation has not completed.
+        construction. None means no duration was recorded. Use status to
+        determine whether evaluation completed.
     """
 
     model_config = ConfigDict(extra="forbid")
+    dataset_role: Literal["train", "test"]
+    # Even though MLFFExperimentResult's bundle.training_unit already contains the group name,
+    #   we still need to store it here for quick access,
+    #   and avoid having to infer it from the dataset_id, source_filename,
+    #   or index in evaluation_manifests.
+    source_group_name: str = Field(min_length=1)
     dataset_id: str
     source_filename: str
-    source_domain: str
+    source_domain: DomainName
     status: Literal["pending", "completed", "failed"] = "pending"
     execution_input_path: str
     prediction_path: str
@@ -86,13 +99,61 @@ class MLFFEvaluationManifest(MSONableModel):
     @field_validator("execution_input_path", "prediction_path")
     @classmethod
     def _relative_path(cls, value: str) -> str:
+        """Require a portable submit-relative path for evaluation inputs and outputs.
+
+        Parameters
+        ----------
+        value : str
+            Candidate relative POSIX path inside the bundle directory.
+
+        Returns
+        -------
+        str
+            Validated relative path unchanged.
+
+        Raises
+        ------
+        TypeError
+            If ``value`` is not a string.
+        ValueError
+            If ``value`` is empty, absolute, drive-qualified, uses backslashes,
+            or contains traversal or unnormalized segments.
+        """
         validate_submit_relative_path(value, label="result file")
         return value
 
     @model_validator(mode="after")
     def _check_completed(self) -> Self:
-        if self.status == "completed" and self.prediction_sha256 is None:
-            raise ValueError("Completed tests require a prediction checksum.")
+        """Ensure checksum and duration presence match evaluation status.
+
+        Returns
+        -------
+        Self
+            This validated evaluation manifest.
+
+        Raises
+        ------
+        ValueError
+            If ``status == "completed"`` while ``prediction_sha256`` is
+            ``None``, if ``status != "completed"`` while
+            ``prediction_sha256`` is populated, or if
+            ``status == "pending"`` while ``wall_time_seconds`` is
+            populated.
+        """
+        if self.status == "completed":
+            if self.prediction_sha256 is None:
+                raise ValueError(
+                    "Completed tests require a prediction checksum."
+                )
+        else:
+            if self.prediction_sha256 is not None:
+                raise ValueError(
+                    "Unfinished tests must not record a prediction checksum."
+                )
+            if self.status == "pending" and self.wall_time_seconds is not None:
+                raise ValueError(
+                    "Pending tests must not record wall_time_seconds."
+                )
         return self
 
 
@@ -129,7 +190,8 @@ class MLFFExperimentManifest(MSONableModel):
         evaluation and transfers are excluded. None means no completed
         measurement; a later evaluation failure does not erase this value.
     evaluation_manifests : tuple[MLFFEvaluationManifest, ...]
-        Test instructions and results in evaluation order, including
+        Held-out files in test-set order, then the complete training file for
+        fine-tuning. These instructions include
         unfinished tests. The runner writes pending entries before execution
         and updates them after each test without a separate test-config file.
     package_versions : dict[str, str or None]
@@ -159,25 +221,70 @@ class MLFFExperimentManifest(MSONableModel):
     @field_validator("bundle_path")
     @classmethod
     def _bundle_relative(cls, value: str) -> str:
+        """Require a portable submit-relative path for the referenced bundle file.
+
+        Parameters
+        ----------
+        value : str
+            Candidate relative POSIX path to ``bundle.json``.
+
+        Returns
+        -------
+        str
+            Validated relative path unchanged.
+
+        Raises
+        ------
+        TypeError
+            If ``value`` is not a string.
+        ValueError
+            If ``value`` is empty, absolute, drive-qualified, uses backslashes,
+            or contains traversal or unnormalized segments.
+        """
         validate_submit_relative_path(value, label="bundle file")
         return value
 
     @model_validator(mode="after")
     def _check_state(self) -> Self:
+        """Validate training duration, unique test keys, and completion status.
+
+        Returns
+        -------
+        Self
+            This validated experiment manifest.
+
+        Raises
+        ------
+        ValueError
+            If ``training_wall_time_seconds`` is inconsistent with
+            ``training_status``, if ``evaluation_manifests`` is empty or
+            contains duplicate ``(dataset_role, dataset_id)`` pairs, or if
+            ``status == "completed"`` while training did not succeed or any
+            evaluation manifest is not completed.
+        """
         if (self.training_status == "completed") != (self.training_wall_time_seconds is not None):
             raise ValueError("Only completed training has a duration.")
-        keys = [entry.dataset_id for entry in self.evaluation_manifests]
+        keys = [(entry.dataset_role, entry.dataset_id) for entry in self.evaluation_manifests]
         if not keys or len(keys) != len(set(keys)):
             raise ValueError("Test dataset keys must be nonempty and unique.")
-        if self.status == "completed" and any(t.status != "completed" for t in self.evaluation_manifests):
-            raise ValueError("Completed manifest contains unfinished tests.")
+        if self.status == "completed":
+            if self.training_status in {"pending", "running", "failed"}:
+                raise ValueError(
+                    "Completed manifest cannot have training_status="
+                    f"{self.training_status!r}."
+                )
+            if any(
+                entry.status != "completed"
+                for entry in self.evaluation_manifests
+            ):
+                raise ValueError("Completed manifest contains unfinished tests.")
         return self
 
     def load_results(
         self, *,
         base_dir: str | Path, require_finite: bool = True,
     ) -> MLFFExperimentResult:
-        """Load predictions and original labels for every completed test.
+        """Check the original split and load each completed evaluation.
 
         Parameters
         ----------
@@ -185,9 +292,10 @@ class MLFFExperimentManifest(MSONableModel):
             Directory containing the manifest's referenced experiment settings
             and predictions. Pass the parent of results.json. Expands ~ and
             resolves relative paths against the current working directory.
-            Ground-truth labels are read from the original split datasets at
-            the root stored in bundle.training_unit, not from this directory.
-            Users must keep those original files unchanged for later analysis.
+            Keep the original training, validation and test datasets at
+            the root recorded in bundle.training_unit. All must match
+            their recorded checksums, even when only some predictions
+            are available.
         require_finite : bool, default True
             Reject NaN and infinity in predictions and reference labels.
 
@@ -268,54 +376,23 @@ class MLFFExperimentResult:
 
     Parameters
     ----------
+    manifest : MLFFExperimentManifest
+        Runner record containing execution status, timings and checksums.
     bundle : MLFFTrainBundle
-        Loaded experiment settings. Original test datasets must be available
-        when loading scientific data; metadata-only loading does not read them.
-    status : ExperimentStatus
-        Saved execution state: prepared, running, completed or failed.
-    attempt_name : str or None
-        Optional attempt label from the manifest; None if none was recorded.
-    training_status : TrainingStatus
-        Saved training state: pending, running, completed, failed, unavailable
-        or not_applicable. Unavailable means no recorded measurement;
-        not_applicable denotes zero-shot evaluation.
-    training_wall_time_seconds : float or None
-        Successful training-call duration in seconds. None means unavailable,
-        not zero. Separate preparation, testing and transfers are excluded.
+        Settings used to train or evaluate this model.
     evaluation_results : tuple[MLFFEvaluationResult, ...]
-        Selected completed tests, in report order. Empty for metadata-only loading.
-    file_sha256 : dict[str, str]
-        Saved output checksums keyed by paths relative to the result JSON.
-    package_versions : dict[str, str or None]
-        Versions recorded once during evaluation. Empty if not recorded;
-        None means a package version could not be found.
+        Completed evaluations in manifest order.
 
     Attributes
     ----------
+    manifest : MLFFExperimentManifest
+        Recorded provenance and timing for this attempt.
     bundle : MLFFTrainBundle
-        Experiment settings loaded from the manifest's referenced settings file.
-    status : ExperimentStatus
-        Recorded execution state, using the same values as the manifest.
-    training_status : TrainingStatus
-        Recorded training state, using the same values as the manifest.
-    attempt_name : str or None
-        Identity of the execution attempt, when recorded.
-    training_wall_time_seconds : float or None
-        Completed training duration, preserved even if a later test failed.
+        Packaged settings referenced by the manifest.
     evaluation_results : tuple[MLFFEvaluationResult, ...]
-        Loaded test data; omitted or unfinished tests are not represented as
-        empty arrays. The manifest still describes all named tests.
-    file_sha256 : dict[str, str]
-        Saved output checksums for recording which predictions a metric used.
-    package_versions : dict[str, str or None]
-        Recorded evaluation package versions, shared by all loaded tests.
+        Aligned predictions and labels for each completed evaluation.
     """
 
+    manifest: MLFFExperimentManifest
     bundle: MLFFTrainBundle
-    status: ExperimentStatus
-    attempt_name: str | None
-    training_status: TrainingStatus
-    training_wall_time_seconds: float | None
     evaluation_results: tuple[MLFFEvaluationResult, ...]
-    file_sha256: dict[str, str]
-    package_versions: dict[str, str | None]

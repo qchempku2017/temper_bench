@@ -904,3 +904,179 @@ def test_managed_identity_rejects_invalid_developer_configuration() -> None:
             @model_validator(mode="after")
             def validate_value(self) -> Self:
                 return self
+
+
+def test_schema_package_exports_and_identity_subclass_type_error() -> None:
+    import temper.schemas as schemas
+
+    for name in (
+        "FrameReference",
+        "InfoEntry",
+        "SplitConfig",
+        "TrainValSplitTrajectory",
+        "EntropyProfile",
+        "EntropyProfilePoint",
+        "QuestsAdapterConfig",
+        "MSONableModel",
+        "ManagedIdentityModel",
+    ):
+        assert name in schemas.__all__
+        assert getattr(schemas, name) is not None
+
+    with pytest.raises(TypeError, match="_IDENTITY_FIELD_NAME"):
+
+        class MissingIdentityMetadata(ManagedIdentityModel):
+            value: int
+
+
+def test_schema_validation_tightenings_across_info_group_split_and_mlff() -> (
+    None
+):
+    from temper.schemas.metrics import ErrorStatistics
+    from temper.schemas.mlff_experiment_result import (
+        MLFFEvaluationManifest,
+        MLFFExperimentManifest,
+    )
+    from temper.schemas.mlff_spec import (
+        MLFFImplementation,
+        PretrainedMLFFSpec,
+    )
+    from temper.schemas.mlff_train_bundle import MLFFBundleFiles
+    from temper.schemas.planes import FramePlanes
+    from temper.schemas.split import SplitConfig
+
+    # FrameReference rejects unsafe path components in domain.
+    with pytest.raises(ValidationError, match="single path component"):
+        FrameReference(domain="../escape", filename="a.extxyz", frame_index=0)
+
+    # InfoEntry rejects whitespace-only strings and duplicate/blank metrics;
+    # subsurface does not trigger surface_force_errors.
+    with pytest.raises(ValidationError, match="Missing required fields"):
+        InfoEntry(**(required_info() | {"name": "   "}))
+    with pytest.raises(ValidationError, match="duplicate"):
+        InfoEntry(
+            **(
+                required_info()
+                | {"required_metric_names": ("force_errors", "force_errors")}
+            )
+        )
+    subsurface = InfoEntry(
+        **(required_info() | {"system_type": ["subsurface_bulk"]})
+    )
+    assert "surface_force_errors" not in subsurface.resolved_metric_names
+    surface = InfoEntry(**(required_info() | {"system_type": ["Si_Surface"]}))
+    assert "surface_force_errors" in surface.resolved_metric_names
+
+    # GroupedDomain rejects empty groups, duplicate info filenames, and invalid cross-tests.
+    info = InfoEntry(**required_info("one.extxyz"))
+    with pytest.raises(ValidationError, match="groups must not be empty"):
+        GroupedDomain(
+            domain="domain",
+            info_entries=[info],
+            grouping_strategy="all",
+            groups={},
+        )
+    with pytest.raises(ValidationError, match="duplicate filenames"):
+        GroupedDomain(
+            domain="domain",
+            info_entries=[info, info],
+            grouping_strategy="all",
+            groups={"all": ["one.extxyz"]},
+        )
+    with pytest.raises(ValidationError, match="unknown target group"):
+        GroupedDomain(
+            domain="domain",
+            info_entries=[info],
+            grouping_strategy="all",
+            groups={"all": ["one.extxyz"]},
+            specify_cross_tests={"all": ["nonexistent"]},
+        )
+
+    # SplitConfig default seed works and invalid bounds are rejected.
+    default_cfg = SplitConfig()
+    assert 0 <= default_cfg.seed < 2**32
+    with pytest.raises(ValidationError):
+        SplitConfig(split_repeats=0)
+    with pytest.raises(ValidationError):
+        SplitConfig(test_ratio=float("nan"))
+    with pytest.raises(ValidationError):
+        SplitConfig(requested_train_ratios=[])
+
+    # Evaluation and experiment manifest consistency.
+    digest = "a" * 64
+    eval_base = {
+        "dataset_role": "test",
+        "source_group_name": "all",
+        "dataset_id": "t0",
+        "source_filename": "in.extxyz",
+        "source_domain": "domain",
+        "execution_input_path": "testing_inputs/in.extxyz",
+        "prediction_path": "testing_outputs/out.npz",
+        "reference_sha256": digest,
+        "requested_properties": ("energy", "forces"),
+        "units": {"energy": "eV", "forces": "eV/A"},
+    }
+    with pytest.raises(ValidationError, match="prediction checksum"):
+        MLFFEvaluationManifest(
+            **(eval_base | {"status": "pending", "prediction_sha256": digest})
+        )
+    with pytest.raises(ValidationError, match="wall_time_seconds"):
+        MLFFEvaluationManifest(
+            **(eval_base | {"status": "pending", "wall_time_seconds": 1.0})
+        )
+    with pytest.raises(ValidationError, match="training_status"):
+        MLFFExperimentManifest(
+            status="completed",
+            bundle_sha256=digest,
+            training_status="failed",
+            evaluation_manifests=(
+                MLFFEvaluationManifest(
+                    **(
+                        eval_base
+                        | {"status": "completed", "prediction_sha256": digest}
+                    )
+                ),
+            ),
+        )
+
+    # MLFFBundleFiles enforces matching test keys and unique output paths.
+    with pytest.raises(ValidationError, match="same test dataset keys"):
+        MLFFBundleFiles(
+            pretrained_model="pretrained/model.pt",
+            training_output_files={"log": "train.log"},
+            test_input_files={"t0": "in0.extxyz"},
+            test_output_files={"t1": "out1.npz"},
+        )
+    with pytest.raises(ValidationError, match="unique"):
+        MLFFBundleFiles(
+            pretrained_model="pretrained/model.pt",
+            training_output_files={"log": "dup.npz"},
+            test_input_files={"t0": "in0.extxyz"},
+            test_output_files={"t0": "dup.npz"},
+        )
+
+    # MLFFImplementation / PretrainedMLFFSpec reject whitespace / empty artifacts.
+    with pytest.raises(ValidationError, match="blank"):
+        MLFFImplementation(name="   ", version="1.0")
+    with pytest.raises(ValidationError, match="must not be empty"):
+        PretrainedMLFFSpec(name="demo", version="1.0", artifacts={})
+
+    # FramePlanes and metric models reject extra keys and invalid plane geometry.
+    with pytest.raises(ValidationError):
+        FramePlanes(
+            normal=(0.0, 0.0, 0.0),
+            offsets_angstrom=(1.0,),
+        )
+    with pytest.raises(ValidationError):
+        FramePlanes(
+            normal=(1.0, 0.0, 0.0),
+            offsets_angstrom=(),
+        )
+    with pytest.raises(ValidationError):
+        ErrorStatistics(
+            rmse=0.1,
+            mae=0.1,
+            max_abs=0.2,
+            count=1,
+            extra_field=123,  # type: ignore[call-arg]
+        )
