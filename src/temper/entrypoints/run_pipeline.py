@@ -19,9 +19,20 @@ def add_run_pipeline_parser(subparsers: argparse._SubParsersAction) -> None:
         resolved from the working directory when the command runs.
     """
     pipeline = subparsers.add_parser(
-        "run_pipeline", help="Fine-tune and evaluate a packaged MLFF bundle."
+        "run_pipeline",
+        help="Fine-tune and evaluate a packaged MLFF bundle.",
+        description=(
+            "Prepare directories and native model configuration files for a"
+            " packaged bundle.json, then run fine-tuning (for fine-tuning"
+            " units) and evaluate all configured datasets unless"
+            " --prepare-only is set."
+        ),
     )
-    pipeline.add_argument("bundle", type=Path)
+    pipeline.add_argument(
+        "bundle",
+        type=Path,
+        help="Path to the packaged bundle.json file.",
+    )
     pipeline.add_argument(
         "--prepare-only",
         action="store_true",
@@ -59,6 +70,20 @@ def run_pipeline_cli(
     prepare_only : bool, optional
         If True, prepare files without running training or evaluation.
         Defaults to False, which executes the complete pipeline.
+
+    Raises
+    ------
+    ValueError
+        If the bundle is invalid or copied inputs no longer match their
+        recorded checksums.
+    OSError
+        If bundle.json or copied inputs cannot be read, or configs,
+        manifests, and prediction outputs cannot be written.
+    RuntimeError
+        If ``prepare_only`` is False and CUDA is unavailable or
+        evaluation fails.
+    subprocess.CalledProcessError
+        If ``prepare_only`` is False and native training fails.
     """
     from temper.mlff.pipeline import runner
 
