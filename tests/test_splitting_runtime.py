@@ -49,6 +49,9 @@ class _EntropyAdapter:
     def __init__(self, config: QuestsAdapterConfig) -> None:
         self.config = config
 
+    def resolve_device(self) -> str:
+        return "cpu"
+
     def get_entropy(self, descriptors: np.ndarray) -> float:
         return float(descriptors.sum())
 
@@ -71,6 +74,58 @@ def test_requested_sizes_and_partition_are_exact_and_deterministic() -> None:
     assert set(train_positions).isdisjoint(test_positions)
     with pytest.raises(ValueError, match="duplicate"):
         partition_trainval_test([pool[0], pool[0]], seed=1, test_ratio=0.5)
+
+
+def test_quests_ranks_frames_even_when_the_pool_is_much_larger_than_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the chosen frames as well as the number of ranking steps.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Gives higher frame indices a larger information gain.
+    """
+    monkeypatch.setattr(selectors, "QuestsAdapter", _EntropyAdapter)
+    ranked_after: list[int] = []
+
+    def score(
+        descriptors: QuestsDescriptorsStorage,
+        adapter: _EntropyAdapter,
+        selected: list[int],
+        remaining: list[int],
+    ) -> np.ndarray:
+        """Rank by index so the expected selection is independent of QUESTS."""
+        ranked_after.append(len(selected))
+        return np.asarray(remaining, dtype=float)
+
+    monkeypatch.setattr(selectors, "compute_information_gain_per_candidate_frame", score)
+    selector = selectors.QuestsIndicesSelector(
+        _storage(400), list(range(400)), requested_train_ratios=[0.1, 0.5],
+        max_train_size=10, seed=11,
+    )
+    selected, remaining, profile = selector.run()
+    assert selector.requested_train_sizes == [2, 10]
+    assert profile.points[0].training_size == 1
+    assert ranked_after == list(range(1, 10))
+    assert selected[1:] == list(range(399, 390, -1))
+    assert sorted(selected + remaining) == list(range(400))
+
+    # A small first set should not slow down all the later ranking steps.
+    selector = selectors.QuestsIndicesSelector(
+        _storage(400), list(range(400)), requested_train_ratios=[0.005, 0.5],
+        seed=11,
+    )
+    assert selector.num_selected_per_step == 5
+    assert len(selector._initialize_selection()) == 1
+
+
+def test_split_rejects_misspelled_options() -> None:
+    """A typo in the requested method must not silently select QUESTS."""
+    with pytest.raises(ValueError, match="train_val_split_methd"):
+        SplitConfig.model_validate({"train_val_split_methd": "random"})
+    with pytest.raises(ValueError, match="descriptr_k"):
+        SplitConfig.model_validate({"quests_adapter_config": {"descriptr_k": 16}})
 
 
 def test_random_selector_maps_full_pool_indices_and_nested_profile(
@@ -218,6 +273,7 @@ def test_split_config_and_orchestration_preserve_partitions(
         for record in caplog.records
     )
     split = result[0]
+    assert split.required_metric_names == grouped.required_metric_names
     trajectory = split.train_val_split_trajectory
     assert len(split.test_set) == 2
     assert trajectory.requested_train_sizes == (2, 4)
@@ -419,3 +475,79 @@ def test_split_config_resolve_domains_skips_io_for_explicit_domains(
     )
     with pytest.raises(ValueError, match="Data root is not a directory"):
         automatic.resolve_domains()
+
+
+def test_selectors_validate_seeds_steps_duplicates_and_preserve_random_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(selectors, "QuestsAdapter", _EntropyAdapter)
+
+    # Default seed=None works without Windows int32 overflow; negative rejected.
+    default_seeded = selectors.RandomIndicesSelector(
+        _storage(10),
+        list(range(10)),
+        requested_train_ratios=[0.2, 0.5],
+        max_train_size=5,
+        seed=None,
+    )
+    assert 0 <= default_seeded.seed < 2**32
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        selectors.RandomIndicesSelector(
+            _storage(10),
+            list(range(10)),
+            requested_train_ratios=[0.2, 0.5],
+            seed=-1,
+        )
+
+    # num_selected_per_step=0 is rejected; default caps at max requested size.
+    with pytest.raises(ValueError, match="positive integer"):
+        selectors.RandomIndicesSelector(
+            _storage(10),
+            list(range(10)),
+            requested_train_ratios=[0.5],
+            seed=1,
+            num_selected_per_step=0,
+        )
+    capped = selectors.RandomIndicesSelector(
+        _storage(100),
+        list(range(100)),
+        requested_train_ratios=[0.5],
+        max_train_size=1,
+        seed=1,
+    )
+    assert capped.num_selected_per_step == 1
+
+    # Duplicate rounded requested_train_sizes are rejected before selection.
+    with pytest.raises(ValueError, match="duplicate requested_train_sizes"):
+        selectors.RandomIndicesSelector(
+            _storage(10),
+            list(range(10)),
+            requested_train_ratios=[0.2, 0.21],
+            seed=1,
+        )
+
+    # Random selection preserves unbiased draw order (not sorted ascending).
+    rng = np.random.default_rng(123)
+    draw = selectors.select_frame_indices_at_random([], 10, list(range(10)), rng)
+    assert draw != sorted(draw)
+    assert sorted(draw) == list(range(10))
+
+    # Helpers reject non-positive num_select and treat total_frame_indices=[] explicitly.
+    class Adapter:
+        def delta_entropy(
+            self, candidate: np.ndarray, reference: np.ndarray
+        ) -> np.ndarray:
+            return np.zeros(len(candidate))
+
+    with pytest.raises(ValueError, match="positive integer"):
+        selectors.greedy_select_frame_indices_by_entropy_gain(
+            _storage(4), Adapter(), [0], 0
+        )
+    with pytest.raises(ValueError, match="not all within"):
+        selectors.greedy_select_frame_indices_by_entropy_gain(
+            _storage(4), Adapter(), [0], 1, total_frame_indices=[]
+        )
+    assert set(selectors.SELECTOR_REGISTRY) >= {"random", "quests"}
+    with pytest.raises(ValueError, match="Unknown train_val_split_method"):
+        selectors.selector_class_factory("nonexistent")
