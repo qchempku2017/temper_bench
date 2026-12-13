@@ -171,3 +171,118 @@ def test_captured_temper_warning_uses_clean_cli_format() -> None:
     assert "DataQualityWarning: input may be incomplete" in output
     assert __file__ not in output
     assert issubclass(DataQualityWarning, TemperWarning)
+
+
+def test_logging_validation_warning_edge_cases_and_reconfiguration() -> None:
+    import pytest
+    from temper.logging import ProgressManager
+
+    with pytest.raises(TypeError, match="str or int"):
+        normalize_log_level(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="str or int"):
+        normalize_log_level(3.14)  # type: ignore[arg-type]
+
+    formatter = TemperFormatter(developer_detail=True)
+    empty_warning = logging.LogRecord(
+        "py.warnings",
+        logging.WARNING,
+        __file__,
+        10,
+        "%s",
+        ("demo.py:10: DataQualityWarning: \n  warnings.warn('')\n",),
+        None,
+    )
+    assert "DataQualityWarning: (demo.py:10)" in formatter.format(
+        empty_warning
+    )
+
+    multiline_warning = logging.LogRecord(
+        "py.warnings",
+        logging.WARNING,
+        __file__,
+        12,
+        "%s",
+        (
+            "demo.py:12: DataQualityWarning: line one\nline two\n"
+            "  warnings.warn('line one\\nline two')\n",
+        ),
+        None,
+    )
+    rendered_multiline = formatter.format(multiline_warning)
+    assert "DataQualityWarning: line one" in rendered_multiline
+    assert "line two (demo.py:12)" in rendered_multiline
+    assert "warnings.warn" not in rendered_multiline
+
+    stream = StringIO()
+    configure_cli_logging("INFO", progress_mode="off", stream=stream)
+    try:
+        temper_logger = logging.getLogger("temper")
+        installed = [
+            h
+            for h in temper_logger.handlers
+            if getattr(h, "_temper_owned_handler", False)
+        ]
+        assert len(installed) == 1
+        close_calls = 0
+        original_close = installed[0].close
+
+        def counted_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            original_close()
+
+        installed[0].close = counted_close  # type: ignore[method-assign]
+        configure_cli_logging("WARNING", progress_mode="off", stream=stream)
+        assert close_calls == 1
+    finally:
+        shutdown_progress()
+
+    with pytest.raises(ValueError, match="Unsupported progress mode"):
+        ProgressManager(mode="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite positive"):
+        ProgressManager(heartbeat_interval=float("nan"))
+    with pytest.raises(ValueError, match="finite positive"):
+        ProgressManager(refresh_interval=float("inf"))
+
+
+def test_progress_manager_update_atomicity_throttling_and_custom_manager() -> (
+    None
+):
+    import pytest
+    from temper.logging import ProgressManager
+
+    manager = ProgressManager(mode="off")
+    logger = logging.getLogger("temper.test.custom_manager")
+    logger.setLevel(logging.INFO)
+    with progress_task(
+        logger, "Custom task", total=5, manager=manager
+    ) as task:
+        assert task.manager is manager
+        task.update(completed=2)
+        with pytest.raises(ValueError, match="not both"):
+            manager.update_task(task, completed=3, advance=1, detail=None)
+        with pytest.raises(ValueError, match="non-negative"):
+            task.update(completed=-1)
+        assert task.completed == 2
+        with pytest.raises(ValueError, match="non-negative"):
+            task.advance(-5)
+        assert task.completed == 2
+
+    tty_stream = _TTYBuffer()
+    throttled = ProgressManager(
+        mode="auto",
+        stream=tty_stream,
+        heartbeat_interval=1.0,
+        refresh_interval=0.04,
+    )
+    try:
+        with progress_task(
+            logger, "Rapid TTY updates", total=500, manager=throttled
+        ) as task:
+            for index in range(500):
+                task.update(completed=index)
+            time.sleep(0.05)
+    finally:
+        throttled.close()
+    # Throttling prevents 500 redraws during a ~50ms window.
+    assert 1 <= tty_stream.getvalue().count("Rapid TTY updates") <= 10
