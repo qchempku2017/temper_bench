@@ -3,6 +3,7 @@ datasets."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, ClassVar, Literal
 from uuid import UUID
 
@@ -80,7 +81,27 @@ class MLFFFileLayout(MSONableModel):
     @field_validator("pretrained_model_filename", "evaluation_model_filename")
     @classmethod
     def _validate_model_filename(cls, value: str | None) -> str | None:
-        """Reject model names that cannot be safely prefixed by a directory."""
+        """Reject model names that cannot be safely prefixed by a directory.
+
+        Parameters
+        ----------
+        value : str or None
+            Candidate relative POSIX filename or ``None`` for an absent
+            optional evaluation export.
+
+        Returns
+        -------
+        str or None
+            Validated filename unchanged, or ``None``.
+
+        Raises
+        ------
+        TypeError
+            If ``value`` is not a string or ``None``.
+        ValueError
+            If ``value`` is empty, absolute, drive-qualified, uses backslashes,
+            or contains traversal or unnormalized segments.
+        """
         if value is not None:
             validate_submit_relative_path(value, label="model filename")
         return value
@@ -90,7 +111,26 @@ class MLFFFileLayout(MSONableModel):
     def _validate_training_filenames(
         cls, value: dict[str, str]
     ) -> dict[str, str]:
-        """Validate every native filename before directory expansion."""
+        """Validate every native filename before directory expansion.
+
+        Parameters
+        ----------
+        value : dict[str, str]
+            Mapping from logical file purpose to relative POSIX filename.
+
+        Returns
+        -------
+        dict[str, str]
+            Validated filename mapping unchanged.
+
+        Raises
+        ------
+        TypeError
+            If any filename is not a string.
+        ValueError
+            If any filename is empty, absolute, drive-qualified, uses
+            backslashes, or contains traversal or unnormalized segments.
+        """
         for name in value.values():
             validate_submit_relative_path(name, label="training filename")
         return value
@@ -129,6 +169,30 @@ class MLFFImplementation(MSONableModel):
     version: str = Field(min_length=1)
     kind: Literal["python_distribution", "executable"] = "python_distribution"
 
+    @field_validator("name", "version")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        """Reject whitespace-only implementation identifiers.
+
+        Parameters
+        ----------
+        value : str
+            Candidate implementation name or version string.
+
+        Returns
+        -------
+        str
+            Validated string unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` contains only whitespace.
+        """
+        if not value.strip():
+            raise ValueError("Implementation name and version must not be blank.")
+        return value
+
 
 class PretrainedMLFFSpec(MSONableModel):
     """Describe the local files that make up one pretrained model.
@@ -145,7 +209,16 @@ class PretrainedMLFFSpec(MSONableModel):
     version : str
         Version or release label of the pretrained weights.
     artifacts : dict[str, LocalArtifactRef]
-        Local files required by the selected integration.
+        Non-empty mapping of local files required by the selected integration.
+
+    Attributes
+    ----------
+    name : str
+        Human-readable model family name.
+    version : str
+        Version or release label of the pretrained weights.
+    artifacts : dict[str, LocalArtifactRef]
+        Local content-addressed file references keyed by package-specific role.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -154,10 +227,79 @@ class PretrainedMLFFSpec(MSONableModel):
     version: str = Field(min_length=1)
     artifacts: dict[str, LocalArtifactRef]
 
+    @field_validator("name", "version")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        """Reject whitespace-only pretrained model names or versions.
+
+        Parameters
+        ----------
+        value : str
+            Candidate pretrained model name or version string.
+
+        Returns
+        -------
+        str
+            Validated string unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` contains only whitespace.
+        """
+        if not value.strip():
+            raise ValueError(
+                "Pretrained model name and version must not be blank."
+            )
+        return value
+
+    @field_validator("artifacts")
+    @classmethod
+    def _validate_artifacts(
+        cls, value: dict[str, LocalArtifactRef]
+    ) -> dict[str, LocalArtifactRef]:
+        """Require at least one artifact with non-blank role keys.
+
+        Parameters
+        ----------
+        value : dict[str, LocalArtifactRef]
+            Mapping from artifact role name to local artifact reference.
+
+        Returns
+        -------
+        dict[str, LocalArtifactRef]
+            Validated non-empty artifact mapping unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is empty or contains a blank role key.
+        """
+        if not value:
+            raise ValueError(
+                "PretrainedMLFFSpec.artifacts must not be empty."
+            )
+        if any(not key.strip() for key in value):
+            raise ValueError(
+                "PretrainedMLFFSpec.artifacts keys must not be blank."
+            )
+        return value
+
 
 def _implementation_identity(value: Any) -> list[dict[str, Any]]:
-    """Return order-independent implementation metadata for identity
-    hashing."""
+    """Return order-independent implementation metadata for identity hashing.
+
+    Parameters
+    ----------
+    value : Any
+        Iterable of :class:`MLFFImplementation` instances or serialized
+        implementation dictionaries.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        JSON-mode dictionaries sorted by ``(name, version, kind)``.
+    """
     items = [
         (
             item.model_dump(mode="json")
@@ -172,8 +314,20 @@ def _implementation_identity(value: Any) -> list[dict[str, Any]]:
 
 
 def _model_identity(value: PretrainedMLFFSpec) -> dict[str, Any]:
-    """Return pretrained-model identity without machine-local source
-    paths."""
+    """Return pretrained-model identity without machine-local source paths.
+
+    Parameters
+    ----------
+    value : PretrainedMLFFSpec
+        Pretrained model specification whose content-addressed identity is
+        extracted.
+
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary containing ``name``, ``version``, and ``artifacts`` mapped
+        from sorted artifact role names to their SHA-256 digests.
+    """
     return {
         "name": value.name,
         "version": value.version,
@@ -256,7 +410,7 @@ class MLFFSpec(ManagedIdentityModel):
         "training_parameters",
         "testing_parameters",
     )
-    _IDENTITY_SOURCE_NORMALIZERS: ClassVar[dict[str, Any]] = {
+    _IDENTITY_SOURCE_NORMALIZERS: ClassVar[dict[str, Callable[[Any], Any]]] = {
         "implementations": _implementation_identity,
         "pretrained_model": _model_identity,
     }
@@ -271,6 +425,30 @@ class MLFFSpec(ManagedIdentityModel):
     training_parameters: dict[str, Any] | None = None
     testing_parameters: dict[str, Any] = Field(default_factory=dict)
     mlff_spec_id: UUID | None = None
+
+    @field_validator("mlff_type")
+    @classmethod
+    def _validate_mlff_type(cls, value: str) -> str:
+        """Reject whitespace-only MLFF family names.
+
+        Parameters
+        ----------
+        value : str
+            Candidate MLFF family key.
+
+        Returns
+        -------
+        str
+            Validated family key unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``value`` contains only whitespace.
+        """
+        if not value.strip():
+            raise ValueError("mlff_type must not be blank.")
+        return value
 
 
 __all__ = [

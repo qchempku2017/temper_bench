@@ -8,7 +8,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, TYPE_CHECKING, TypeVar
 
 from temper.schemas.artifact import LocalArtifactRef
 from temper.schemas.mlff_spec import (
@@ -20,7 +20,7 @@ from temper.schemas.mlff_spec import (
 from temper.utils.file_paths import validate_submit_relative_path
 from temper.utils.defaults import DEFAULT_MLFF_PRETRAINED_MODELS_DIR
 
-_Builder = TypeVar("_Builder", bound="BaseSpecBuilder")
+BuilderT = TypeVar("BuilderT", bound="BaseSpecBuilder")
 
 
 # Utilities to load pretrained checkpoint metadata.
@@ -128,12 +128,13 @@ class BaseSpecBuilder(ABC):
         supplied by the catalog for variants.
     training_parameters : dict[str, Any] or None, optional
         Native overrides; None selects zero-shot, {} enables training
-        defaults.
+        defaults. Deep-copied at initialization so later caller edits do
+        not affect built specifications.
     testing_parameters : dict[str, Any] or None, optional
-        ASE calculator options; TEMPER manages hardware selection.
-        Variant options are included automatically. Conflicting task or
-        model-type options are rejected so the selected model identity
-        stays accurate.
+        ASE calculator options; TEMPER manages hardware selection, so
+        ``"device"`` is rejected. Variant options are included
+        automatically. Conflicting task or model-type options are
+        rejected so the selected model identity stays accurate.
     file_layout : MLFFFileLayout or None, optional
         Complete packaging filename settings. None copies this family's
         default_file_layout. Names are relative to the writer's respective
@@ -174,6 +175,9 @@ class BaseSpecBuilder(ABC):
     patience_key : str or None
         Early-stopping field managed as epoch count plus one, when
         applicable.
+    reserved_training_keys : frozenset[str]
+        TEMPER-managed training parameter keys rejected when supplied by
+        callers.
     registry : dict[str, type[BaseSpecBuilder]]
         Builder classes indexed by explicit registration names and
         aliases.
@@ -183,28 +187,41 @@ class BaseSpecBuilder(ABC):
     ValueError
         If variant and explicit checkpoint identity fields are mixed,
         required identity fields are absent, the source filename is not
-        a portable relative path, calculator options conflict with the
-        selected variant, or packaging filenames are invalid.
+        a portable relative path, calculator options include ``"device"``
+        or conflict with the selected variant, or packaging filenames
+        are invalid.
     """
 
     registry: ClassVar[dict[str, type[BaseSpecBuilder]]] = {}
     default_file_layout: ClassVar[MLFFFileLayout]
-    implementations: tuple[MLFFImplementation, ...]
-    training_implementations: tuple[MLFFImplementation, ...] = ()
-    training_defaults: dict[str, Any]
-    epoch_key: str
-    patience_key: str | None = None
+    implementations: ClassVar[tuple[MLFFImplementation, ...]]
+    training_implementations: ClassVar[tuple[MLFFImplementation, ...]] = ()
+    training_defaults: ClassVar[dict[str, Any]]
+    epoch_key: ClassVar[str]
+    patience_key: ClassVar[str | None] = None
+    reserved_training_keys: ClassVar[frozenset[str]] = frozenset()
 
-    @property
-    @abstractmethod
-    def mlff_type(self) -> str:
-        """Family key; concrete builders supply this as a class
-        attribute."""
+    if TYPE_CHECKING:
+        mlff_type: ClassVar[str]
+    else:
+
+        @property
+        @abstractmethod
+        def mlff_type(self) -> str:
+            """Family key; concrete builders supply this as a class
+            attribute.
+
+            Returns
+            -------
+            str
+                Canonical MLFF family identifier stored in built
+                ``MLFFSpec`` records and used to look up catalog variants.
+            """
 
     @classmethod
     def register(
         cls, name: str, alias: str | list[str] | None = None
-    ) -> Callable[[type[_Builder]], type[_Builder]]:
+    ) -> Callable[[type[BuilderT]], type[BuilderT]]:
         """Return a decorator that registers a builder class.
 
         Parameters
@@ -216,16 +233,48 @@ class BaseSpecBuilder(ABC):
 
         Returns
         -------
-        Callable
+        Callable[[type[BuilderT]], type[BuilderT]]
             Decorator that records and returns the supplied class
             unchanged.
-        """
 
-        def decorate(subclass: type[_Builder]) -> type[_Builder]:
-            cls.registry[name] = subclass
-            if alias is not None:
-                for key in ([alias] if isinstance(alias, str) else alias):
-                    cls.registry[key] = subclass
+        Raises
+        ------
+        ValueError
+            Raised by the returned decorator if ``name`` or any key in
+            ``alias`` is already registered to a different builder class.
+        """
+        keys = [name]
+        if alias is not None:
+            keys.extend([alias] if isinstance(alias, str) else alias)
+
+        def decorate(subclass: type[BuilderT]) -> type[BuilderT]:
+            """Register ``subclass`` under the configured family keys.
+
+            Parameters
+            ----------
+            subclass : type[BuilderT]
+                Concrete specification builder class to register.
+
+            Returns
+            -------
+            type[BuilderT]
+                ``subclass`` unchanged after registration.
+
+            Raises
+            ------
+            ValueError
+                If any registration key is already bound to a different
+                builder class.
+            """
+            for key in keys:
+                existing = cls.registry.get(key)
+                if existing is not None and existing is not subclass:
+                    raise ValueError(
+                        f"Spec builder key {key!r} is already registered to "
+                        f"{existing.__name__}."
+                    )
+            for key in keys:
+                cls.registry[key] = subclass
             return subclass
 
         return decorate
@@ -254,21 +303,21 @@ class BaseSpecBuilder(ABC):
             model_name = preset["model_name"]
             model_version = preset["model_version"]
             model_filename = preset["model_filename"]
-        for name, value in (
-            ("model_name", model_name),
-            ("model_version", model_version),
-            ("model_filename", model_filename),
-        ):
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(
-                    f"{name} must be a non-empty string; provide variant or"
-                    " all three explicit model fields."
-                )
-        assert (
-            model_name is not None
-            and model_version is not None
-            and model_filename is not None
-        ), "Explicit model fields must be non-None after validation."
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError(
+                "model_name must be a non-empty string; provide variant or"
+                " all three explicit model fields."
+            )
+        if not isinstance(model_version, str) or not model_version.strip():
+            raise ValueError(
+                "model_version must be a non-empty string; provide variant or"
+                " all three explicit model fields."
+            )
+        if not isinstance(model_filename, str) or not model_filename.strip():
+            raise ValueError(
+                "model_filename must be a non-empty string; provide variant or"
+                " all three explicit model fields."
+            )
 
         self.variant = variant
         self.model_name: str = model_name
@@ -281,9 +330,17 @@ class BaseSpecBuilder(ABC):
             if pretrained_model_dir is None
             else pretrained_model_dir
         ).expanduser()
-        self.training_parameters: dict[str, Any] | None = training_parameters
+        self.training_parameters: dict[str, Any] | None = (
+            None
+            if training_parameters is None
+            else deepcopy(training_parameters)
+        )
         options = deepcopy(preset.get("testing_parameters", {}))
         for key, value in (testing_parameters or {}).items():
+            if key == "device":
+                raise ValueError(
+                    "testing_parameters['device'] is managed by TEMPER."
+                )
             if key in options and options[key] != value:
                 raise ValueError(
                     f"Variant {variant!r} requires testing_parameters[{key!r}]"
@@ -300,15 +357,53 @@ class BaseSpecBuilder(ABC):
     @classmethod
     def available_variants(cls) -> tuple[str, ...]:
         """Return catalog variant keys without inspecting local
-        checkpoint files."""
+        checkpoint files.
+
+        Returns
+        -------
+        tuple[str, ...]
+            Ordered variant keys defined for ``cls.mlff_type`` in the
+            packaged pretrained-model catalog.
+
+        Raises
+        ------
+        ValueError
+            If ``cls.mlff_type`` is not a concrete string family key or
+            is absent from the packaged catalog.
+        """
+        if not isinstance(cls.mlff_type, str):
+            raise ValueError(
+                f"{cls.__name__} does not define a concrete string mlff_type."
+            )
         return tuple(pretrained_model_variants(cls.mlff_type))
 
     def prepare_training(self) -> dict[str, Any]:
         """Return independent native defaults merged with caller
-        overrides."""
+        overrides.
+
+        Returns
+        -------
+        dict[str, Any]
+            Independent copy of ``training_defaults`` updated with
+            ``training_parameters`` and with ``patience_key`` set to
+            ``epochs + 1`` when applicable.
+
+        Raises
+        ------
+        ValueError
+            If the caller overrides a TEMPER-managed ``patience_key`` or
+            a key in ``reserved_training_keys``, or if ``epoch_key`` is
+            not a positive integer.
+        """
         overrides = self.training_parameters or {}
         if self.patience_key and self.patience_key in overrides:
             raise ValueError(f"{self.patience_key!r} is managed by TEMPER.")
+        reserved = sorted(self.reserved_training_keys & overrides.keys())
+        if reserved:
+            raise ValueError(
+                "TEMPER-managed training parameters cannot be overridden: "
+                f"{reserved!r}."
+            )
         parameters = deepcopy(self.training_defaults)
         parameters.update(deepcopy(overrides))
 
@@ -345,11 +440,16 @@ class BaseSpecBuilder(ABC):
         Raises
         ------
         ValueError
-            If the checkpoint is missing, training controls are invalid,
-            or the packaging filenames are invalid.
+            If the checkpoint is missing, training controls or
+            calculator options are invalid, or the packaging filenames
+            are invalid.
         OSError
             If the checkpoint or backend metadata cannot be read.
         """
+        if "device" in self.testing_parameters:
+            raise ValueError(
+                "testing_parameters['device'] is managed by TEMPER."
+            )
         artifacts = {
             "model": LocalArtifactRef.from_path(
                 self.pretrained_model_dir / self.model_filename
@@ -379,5 +479,5 @@ class BaseSpecBuilder(ABC):
                 artifacts=artifacts,
             ),
             training_parameters=training,
-            testing_parameters=deepcopy(self.testing_parameters or {}),
+            testing_parameters=deepcopy(self.testing_parameters),
         )
