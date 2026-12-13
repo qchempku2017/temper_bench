@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
-from importlib import resources
 from pathlib import Path
 from types import ModuleType
 
@@ -22,31 +20,8 @@ from temper.schemas.train_unit import TrainingUnit
 from temper.mlff.pipeline import evaluate_mlff as evaluation
 from temper.mlff.pipeline.runner import create_result_manifest, make_evaluation_manifests
 from temper.utils.file_hashing import file_sha256
-
-
-class FakeCalculator(Calculator):
-    """Deterministic energy/force/stress calculator for runtime tests."""
-
-    implemented_properties = ["energy", "forces", "stress"]
-
-    def calculate(
-        self,
-        atoms=None,
-        properties=("energy", "forces", "stress"),
-        system_changes=all_changes,
-    ) -> None:
-        super().calculate(atoms, properties, system_changes)
-        assert atoms is not None
-        atom_count = len(atoms)
-        self.results = {
-            "energy": float(atom_count),
-            "forces": np.full((atom_count, 3), float(atom_count)),
-            # ASE's six-vector order is xx, yy, zz, yz, xz, xy. The
-            # generic
-            # runner requests voigt=False and persists the resulting
-            # tensor.
-            "stress": np.arange(6, dtype=float),
-        }
+from conftest import make_test_unit
+from fake_calculator import FakeCalculator
 
 
 class NoStressCalculator(Calculator):
@@ -70,6 +45,24 @@ def _write_runtime_manifest(
     root: Path, unit: TrainingUnit, spec_factory: Callable[..., MLFFSpec], *,
     stress: bool = True,
 ) -> tuple[Path, MLFFExperimentManifest]:
+    """Package a zero-shot example with the requested reference labels.
+
+    Parameters
+    ----------
+    root : Path
+        Parent of the temporary run directory.
+    unit : TrainingUnit
+        Source of the two demo test datasets.
+    spec_factory : Callable[..., MLFFSpec]
+        Builds a MACE specification using test weights.
+    stress : bool, default True
+        Keep stress labels on the test frames.
+
+    Returns
+    -------
+    tuple[Path, MLFFExperimentManifest]
+        Run directory and saved manifest ready for evaluation.
+    """
     if not stress:
         for name in unit.test_sets:
             path = unit.resolve_local_dataset_path(name)
@@ -77,8 +70,9 @@ def _write_runtime_manifest(
             for frame in frames:
                 frame.calc.results.pop("stress")
             write(path, frames, format="extxyz")
+        unit = make_test_unit(unit.root_path, finetune=False)
     bundle = MLFFTrainBundle(
-        training_unit=unit.copy_with_refreshed_dataset_hashes(),
+        training_unit=unit,
         mlff_spec=spec_factory("mace", with_training=False),
     )
     target, packaged = bundle.write_submit_folder(root / "run")
@@ -94,10 +88,9 @@ def _install_fake_adapter(monkeypatch: pytest.MonkeyPatch, calculator: Calculato
     monkeypatch.setattr(evaluation, "build_calculator", module.build_calculator)
 
 
-@pytest.mark.parametrize("recorded_hashes", [False, True])
 def test_pending_manifests_preserve_bundle_and_roundtrip(
     tmp_path: Path, zeroshot_training_unit: TrainingUnit,
-    mlff_spec_factory: Callable[..., MLFFSpec], recorded_hashes: bool,
+    mlff_spec_factory: Callable[..., MLFFSpec],
 ) -> None:
     """Create independent pending instructions with checked reference identities.
 
@@ -109,9 +102,6 @@ def test_pending_manifests_preserve_bundle_and_roundtrip(
         Test-only input record with automatically calculated checksums.
     mlff_spec_factory : Callable[..., MLFFSpec]
         Creates a model specification with readable dummy weights.
-    recorded_hashes : bool
-        Whether checksums remain present in the packaged metadata, or are
-        omitted to exercise execution with an older metadata-only record.
     """
     bundle = MLFFTrainBundle(
         training_unit=zeroshot_training_unit,
@@ -120,21 +110,8 @@ def test_pending_manifests_preserve_bundle_and_roundtrip(
     with pytest.raises(ValueError, match="not been packaged"):
         make_evaluation_manifests(bundle)
     root, packaged = bundle.write_submit_folder(tmp_path / "run")
-    if not recorded_hashes:
-        data = packaged.model_dump(exclude={"mlff_train_bundle_id"})
-        data["training_unit"].pop("dataset_sha256")
-        data["training_unit"].pop("training_unit_id")
-        packaged = MLFFTrainBundle.model_validate(
-            data, context={"verify_files": False}
-        )
-        packaged.to_json_file(root / "bundle.json", context={"verify_files": False})
     before = packaged.model_dump()
-    if recorded_hashes:
-        tests = make_evaluation_manifests(packaged)
-    else:
-        with pytest.raises(ValueError, match="bundle_root is required"):
-            make_evaluation_manifests(packaged)
-        tests = make_evaluation_manifests(packaged, bundle_root=root)
+    tests = make_evaluation_manifests(packaged)
     assert all(isinstance(test, MLFFEvaluationManifest) for test in tests)
     for test in tests:
         assert test.status == "pending"
@@ -218,16 +195,14 @@ def test_evaluation_uses_shared_bundle_settings(
     assert calls == [family]
     assert restored.status == "completed"
     assert restored.training_wall_time_seconds == (2.5 if finetune else None)
-    assert len(restored.load_results(base_dir=root).evaluation_results) == len(unit.test_sets)
+    assert len(restored.load_results(base_dir=root).evaluation_results) == len(unit.test_sets) + int(finetune)
 
 
-@pytest.mark.parametrize("recorded_hashes", [False, True])
-def test_evaluation_checks_manifest_hashes_before_each_dataset(
+def test_evaluation_checks_all_inputs_before_replacing_predictions(
     tmp_path: Path, zeroshot_training_unit: TrainingUnit,
     mlff_spec_factory: Callable[..., MLFFSpec], monkeypatch: pytest.MonkeyPatch,
-    recorded_hashes: bool,
 ) -> None:
-    """Keep finished predictions when a later reference file changes.
+    """Reject a changed second file before overwriting the first result.
 
     Parameters
     ----------
@@ -239,38 +214,27 @@ def test_evaluation_checks_manifest_hashes_before_each_dataset(
         Creates a zero-shot MACE specification with dummy weights.
     monkeypatch : pytest.MonkeyPatch
         Installs a deterministic calculator without requiring a GPU.
-    recorded_hashes : bool
-        Whether the packaged metadata includes hashes or manifest creation
-        calculates them for an older metadata-only record.
     """
     root, bundle = MLFFTrainBundle(
         training_unit=zeroshot_training_unit,
         mlff_spec=mlff_spec_factory("mace", with_training=False),
     ).write_submit_folder(tmp_path / "run")
-    if not recorded_hashes:
-        data = bundle.model_dump(exclude={"mlff_train_bundle_id"})
-        data["training_unit"].pop("dataset_sha256")
-        data["training_unit"].pop("training_unit_id")
-        bundle = MLFFTrainBundle.model_validate(
-            data, context={"verify_files": False}
-        )
-        bundle.to_json_file(root / "bundle.json", context={"verify_files": False})
     manifest = create_result_manifest(bundle, root)
     manifest.to_json_file(root / "results.json")
     manifest = MLFFExperimentManifest.from_json_file(root / "results.json")
-    second = manifest.evaluation_manifests[1]
-    (root / second.execution_input_path).write_bytes(b"changed reference")
     _install_fake_adapter(monkeypatch, FakeCalculator())
-    with pytest.raises(ValueError, match="Test dataset bytes changed: test_cross.extxyz"):
+    evaluation.run_evaluation(manifest, bundle_root=root)
+    before = (root / "results.json").read_bytes()
+    first, second = manifest.evaluation_manifests
+    prediction = root / first.prediction_path
+    previous = prediction.read_bytes()
+    (root / second.execution_input_path).write_bytes(b"changed reference")
+    with pytest.raises(ValueError, match="Packaged input changed: .*test_cross.extxyz"):
         evaluation.run_evaluation(manifest, bundle_root=root)
-    saved = MLFFExperimentManifest.from_json_file(root / "results.json")
-    assert saved.status == "failed"
-    assert [test.status for test in saved.evaluation_manifests] == ["completed", "failed"]
-    assert saved.evaluation_manifests[0].prediction_sha256 is not None
-    assert saved.evaluation_manifests[0].wall_time_seconds is not None
-    assert saved.evaluation_manifests[1].prediction_sha256 is None
-    assert saved.evaluation_manifests[1].wall_time_seconds is None
-    assert len(saved.load_results(base_dir=root).evaluation_results) == 1
+    assert (root / "results.json").read_bytes() == before
+    assert prediction.read_bytes() == previous
+    assert manifest.status == "completed"
+    assert len(manifest.load_results(base_dir=root).evaluation_results) == 2
 
 
 def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
@@ -341,7 +305,7 @@ def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
     }
     assert "temper-bench" in recorded.package_versions
     loaded = recorded.load_results(base_dir=tmp_path)
-    assert loaded.package_versions == recorded.package_versions
+    assert loaded.manifest is recorded
     assert loaded.evaluation_results[0].manifest == first_test
     np.testing.assert_array_equal(loaded.evaluation_results[0].predictions["energies"], [1.0, 2.0])
 
@@ -411,3 +375,37 @@ def test_generic_runner_rejects_dataset_escape(
     _install_fake_adapter(monkeypatch, FakeCalculator())
     with pytest.raises(ValueError, match="does not match its bundle"):
         evaluation.run_evaluation(manifest, bundle_root=tmp_path)
+
+
+def test_generic_runner_excludes_input_hashing_from_wall_time(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    zeroshot_training_unit: TrainingUnit,
+    mlff_spec_factory: Callable[..., MLFFSpec],
+) -> None:
+    """Exclude source dataset SHA-256 verification from recorded wall_time_seconds."""
+    tmp_path, manifest = _write_runtime_manifest(
+        tmp_path, zeroshot_training_unit, mlff_spec_factory, stress=False
+    )
+    _install_fake_adapter(monkeypatch, FakeCalculator())
+
+    real_sha256 = file_sha256
+    clock = [100.0]
+
+    def slow_sha256(path: Path) -> str:
+        digest = real_sha256(path)
+        if path.suffix == ".extxyz":
+            clock[0] += 50.0
+        return digest
+
+    def fake_perf_counter() -> float:
+        clock[0] += 1.0
+        return clock[0]
+
+    monkeypatch.setattr("temper.job_management.input_utils.file_sha256", slow_sha256)
+    monkeypatch.setattr(evaluation.time, "perf_counter", fake_perf_counter)
+
+    evaluation.run_evaluation(manifest, bundle_root=tmp_path)
+    assert clock[0] >= 200.0
+    for entry in manifest.evaluation_manifests:
+        assert entry.wall_time_seconds == pytest.approx(1.0)

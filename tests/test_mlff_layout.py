@@ -12,7 +12,7 @@ from ruamel.yaml import YAML
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle, MLFFBundleFiles
 from temper.mlff.pipeline import runner, evaluate_mlff
 from temper.mlff.pipeline.runner import create_result_manifest, make_evaluation_manifests
-from test_mlff_runtime import FakeCalculator
+from fake_calculator import FakeCalculator
 
 
 @pytest.mark.parametrize(
@@ -61,8 +61,8 @@ def test_adapters_use_recorded_paths_instead_of_rebuilding_defaults(
     monkeypatch.chdir(tmp_path)
     adapter = runner.prepare_bundle(remote / "bundle.json")
     inputs, outputs = files.training_input_files, files.training_output_files
-    tests = make_evaluation_manifests(adapter.bundle, bundle_root=remote)
-    assert tests == make_evaluation_manifests(bundle, bundle_root=remote)
+    tests = make_evaluation_manifests(adapter.bundle)
+    assert tests == make_evaluation_manifests(bundle)
     assert all(
         (remote / test.execution_input_path).is_file() for test in tests
     )
@@ -220,6 +220,4 @@ def test_temporary_model_cannot_replace_permanent_model():
             evaluation_model="training_outputs/model.pt",
             test_input_files={},
             test_output_files={},
-            training_stress=True,
-            test_stress=[],
         )

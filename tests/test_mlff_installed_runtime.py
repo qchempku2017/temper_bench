@@ -19,7 +19,7 @@ from temper.mlff.pipeline import runner
 from temper.mlff.pipeline import evaluate_mlff
 from temper.mlff.pipeline.training_adapters.mace import MACEAdapter
 from temper.mlff.pipeline.training_adapters import base as adapter_base
-from test_mlff_runtime import FakeCalculator
+from fake_calculator import FakeCalculator
 
 
 @pytest.mark.parametrize(
@@ -58,7 +58,7 @@ def test_prepare_after_relocation_without_original_inputs(
         == finetune_training_unit.training_unit_id
     )
     assert (remote / "training_inputs/run.sh").is_file() == (family != "nep89")
-    tests = make_evaluation_manifests(adapter.bundle, bundle_root=remote)
+    tests = make_evaluation_manifests(adapter.bundle)
     assert all(
         (remote / test.execution_input_path).is_file() for test in tests
     )
@@ -227,7 +227,7 @@ def test_runner_trains_then_evaluates_from_another_directory(
     )
     summary = json.loads((target / "results.json").read_text())
     assert summary["status"] == "completed"
-    assert len(summary["evaluation_manifests"]) == len(unit.test_sets)
+    assert len(summary["evaluation_manifests"]) == len(unit.test_sets) + int(unit.train_set is not None)
     with np.load(target / summary["evaluation_manifests"][0]["prediction_path"], allow_pickle=False) as saved:
         assert "_metadata" not in saved.files
     assert "temper-bench" in summary["package_versions"]
@@ -380,19 +380,64 @@ def test_deepmd_conversion_uses_ase_reader_and_writes_systems(
 
     def from_file(source, *, fmt):
         calls.append((source, fmt))
-        return SimpleNamespace(
-            to=lambda fmt, output: calls.append((fmt, output))
-        )
+
+        def write_systems(output_fmt, staging):
+            calls.append((output_fmt, staging))
+            (Path(staging) / "type_map.raw").write_text("H\n", encoding="utf-8")
+
+        return SimpleNamespace(to=write_systems)
 
     module.MultiSystems = SimpleNamespace(from_file=from_file)
     monkeypatch.setitem(sys.modules, "dpdata", module)
     source, output = tmp_path / "train.extxyz", tmp_path / "systems"
     prepare_dataset(source, output)
     assert output.is_dir()
-    assert calls == [
-        (str(source), "ase/structure"),
-        ("deepmd/npy", str(output)),
-    ]
+    assert (output / "type_map.raw").read_text(encoding="utf-8") == "H\n"
+    assert calls[0] == (str(source), "ase/structure")
+    assert calls[1][0] == "deepmd/npy"
+    assert Path(calls[1][1]).parent == output.parent
+    assert not Path(calls[1][1]).exists()
+
+
+def test_deepmd_conversion_rerun_is_idempotent_and_cleans_staging_on_failure(
+    tmp_path, monkeypatch
+):
+    from types import ModuleType, SimpleNamespace
+    from temper.mlff.pipeline.data_preparation.deepmd import prepare_dataset
+
+    version = {"value": "first"}
+    module = ModuleType("dpdata")
+
+    def from_file(source, *, fmt):
+        del source, fmt
+
+        def write_systems(output_fmt, staging):
+            del output_fmt
+            if version["value"] == "fail":
+                (Path(staging) / "partial").write_text("bad", encoding="utf-8")
+                raise RuntimeError("dpdata conversion failed")
+            (Path(staging) / "marker.txt").write_text(
+                version["value"], encoding="utf-8"
+            )
+
+        return SimpleNamespace(to=write_systems)
+
+    module.MultiSystems = SimpleNamespace(from_file=from_file)
+    monkeypatch.setitem(sys.modules, "dpdata", module)
+    source, output = tmp_path / "train.extxyz", tmp_path / "systems"
+
+    prepare_dataset(source, output)
+    assert (output / "marker.txt").read_text(encoding="utf-8") == "first"
+
+    version["value"] = "second"
+    prepare_dataset(source, output)
+    assert (output / "marker.txt").read_text(encoding="utf-8") == "second"
+
+    version["value"] = "fail"
+    with pytest.raises(RuntimeError, match="dpdata conversion failed"):
+        prepare_dataset(source, output)
+    assert (output / "marker.txt").read_text(encoding="utf-8") == "second"
+    assert list(tmp_path.glob(".systems.*.tmp")) == []
 
 
 def test_training_failure_does_not_start_testing(
@@ -446,7 +491,7 @@ def test_bundle_owns_test_configuration_after_serialization(
         mlff_spec=mlff_spec_factory("mace"),
     ).write_submit_folder(tmp_path / "job")[0]
     bundle = MLFFTrainBundle.from_json_file(target / "bundle.json")
-    tests = make_evaluation_manifests(bundle, bundle_root=target)
+    tests = make_evaluation_manifests(bundle)
     # Changing an installed builder's default cannot change a packaged
     # model path.
     monkeypatch.setattr(
@@ -465,7 +510,7 @@ def test_bundle_owns_test_configuration_after_serialization(
         == adapter.trained_model_path
         == "training_outputs/finetuned_mace.model"
     )
-    assert tests == make_evaluation_manifests(adapter.bundle, bundle_root=target)
+    assert tests == make_evaluation_manifests(adapter.bundle)
 
 
 @pytest.mark.parametrize("run_seed", [42, 23])

@@ -3,8 +3,6 @@
 import json
 import logging
 from pathlib import Path
-from types import ModuleType
-import sys
 
 from temper.mlff.pipeline.runner import make_evaluation_manifests
 
@@ -13,7 +11,7 @@ from pydantic import ValidationError
 
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.mlff.bundle_writers import MLFFBundleWriter, write_submit_folder
-from temper.mlff.pipeline import evaluate_mlff, runner
+from temper.mlff.pipeline import runner
 from temper.mlff.pipeline.training_adapters import (
     BaseMLFFAdapter,
     mlff_adapter_factory,
@@ -82,10 +80,12 @@ def test_manifest_matches_results_and_native_inputs(
     target, packaged = bundle.write_submit_folder(tmp_path / "job")
     files = packaged.files
     adapter = runner.prepare_bundle(target / "bundle.json")
-    tests = make_evaluation_manifests(packaged, bundle_root=target)
+    tests = make_evaluation_manifests(packaged)
     assert files.result_manifest == "results.json"
     for test in tests:
-        assert test.prediction_path == files.test_output_files[test.dataset_id]
+        expected = (files.training_output_files["training_predictions"] if test.dataset_role == "train"
+                    else files.test_output_files[test.dataset_id])
+        assert test.prediction_path == expected
     if finetune:
         assert (
             files.training_output_files["training_log"]
@@ -138,8 +138,6 @@ def test_manifest_rejects_nonportable_paths(field, path):
         pretrained_model="pretrained_models/model",
         test_input_files={},
         test_output_files={},
-        training_stress=None,
-        test_stress=[],
     )
     payload[field] = (
         path
@@ -209,6 +207,7 @@ def test_deepmd_freezes_for_evaluation_and_cleans_up(
             output.write_bytes(b"predictions")
             entry.status = "completed"
             entry.prediction_sha256 = file_sha256(output)
+            entry.wall_time_seconds = 0.01
 
     monkeypatch.setattr(adapter_type, "train", train)
     monkeypatch.setattr(deepmd.subprocess, "run", freeze)
@@ -270,3 +269,110 @@ def test_default_seeds_are_42(family, key, mlff_spec_factory):
     assert spec.training_parameters[key] == 42
     if family == "mace":
         assert "valid_fraction" not in spec.training_parameters
+
+
+@pytest.mark.parametrize("base", [BaseMLFFAdapter, BaseSpecBuilder])
+def test_registration_rejects_overwriting_different_class(base, monkeypatch):
+    monkeypatch.setattr(base, "registry", {})
+    first = type("First", (), {})
+    second = type("Second", (), {})
+    base.register("canonical", alias="short")(first)
+    # Re-registering the same class is idempotent.
+    assert base.register("canonical", alias="short")(first) is first
+    with pytest.raises(ValueError, match="already registered"):
+        base.register("other", alias="short")(second)
+    assert "other" not in base.registry
+    assert base.registry["short"] is first
+
+
+def test_adapter_retained_output_keys_are_composed_per_backend():
+    base_keys = ("training_predictions", "trained_model", "training_log")
+    assert BaseMLFFAdapter.retained_output_keys == base_keys
+    assert mlff_adapter_factory("mace").retained_output_keys == base_keys
+    assert mlff_adapter_factory("mattersim").retained_output_keys == base_keys
+    assert mlff_adapter_factory("nep89").retained_output_keys == base_keys
+    assert mlff_adapter_factory("sevennet").retained_output_keys == (
+        *base_keys,
+        "resolved_config",
+    )
+    for family in ("dpa4", "dpa4c"):
+        assert mlff_adapter_factory(family).retained_output_keys == (
+            *base_keys,
+            "adapted_config",
+            "learning_curve",
+        )
+
+
+def test_mattersim_adapter_rejects_reserved_cli_keys(
+    tmp_path, finetune_training_unit, mlff_spec_factory
+):
+    target, packaged = MLFFTrainBundle(
+        training_unit=finetune_training_unit,
+        mlff_spec=mlff_spec_factory("mattersim"),
+    ).write_submit_folder(tmp_path / "job")
+    packaged.mlff_spec.training_parameters["device"] = "cpu"
+    adapter = mlff_adapter_factory("mattersim")(packaged, target)
+    with pytest.raises(ValueError, match="TEMPER-managed"):
+        adapter.training_file_contents(training_stress=True)
+
+
+def test_deepmd_prepare_training_preserves_normalized_config(
+    tmp_path, finetune_training_unit, mlff_spec_factory, monkeypatch
+):
+    from temper.mlff.pipeline.data_preparation import deepmd as deepmd_prep
+
+    target, _ = MLFFTrainBundle(
+        training_unit=finetune_training_unit,
+        mlff_spec=mlff_spec_factory("dpa4"),
+    ).write_submit_folder(tmp_path / "job")
+    adapter = runner.prepare_bundle(target / "bundle.json")
+    config_path = target / adapter.input_path("config")
+    # Reformat with custom spacing while keeping normalized semantics.
+    custom_text = json.dumps(
+        json.loads(config_path.read_text(encoding="utf-8")), indent=4
+    )
+    config_path.write_text(custom_text, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(deepmd_prep, "prepare_dataset", lambda src, dst: None)
+    adapter.prepare_training()
+    assert config_path.read_text(encoding="utf-8") == custom_text
+
+
+@pytest.mark.parametrize("bad_per_epoch", [0, -2, True, False, 1.5])
+def test_sevennet_adapter_rejects_invalid_per_epoch(
+    bad_per_epoch, tmp_path, finetune_training_unit, mlff_spec_factory
+):
+    target, packaged = MLFFTrainBundle(
+        training_unit=finetune_training_unit,
+        mlff_spec=mlff_spec_factory("sevennet"),
+    ).write_submit_folder(tmp_path / "job")
+    packaged.mlff_spec.training_parameters["per_epoch"] = bad_per_epoch
+    adapter = mlff_adapter_factory("sevennet")(packaged, target)
+    with pytest.raises(ValueError, match="per_epoch"):
+        adapter.training_file_contents(training_stress=True)
+
+
+def test_nep89_adapter_raises_runtime_error_on_malformed_loss_out(
+    tmp_path, finetune_training_unit, mlff_spec_factory, monkeypatch
+):
+    import sys
+    from types import ModuleType
+
+    target, _ = MLFFTrainBundle(
+        training_unit=finetune_training_unit,
+        mlff_spec=mlff_spec_factory("nep89"),
+    ).write_submit_folder(tmp_path / "job")
+    adapter = runner.prepare_bundle(target / "bundle.json")
+
+    fake_torchnep = ModuleType("torchnep")
+
+    def fake_train_nep(*args, output_dir, **kwargs):
+        del args, kwargs
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "loss.out").write_text("not_an_int 1.0 2.0\n", encoding="utf-8")
+        (out / "nep_final.txt").write_text("nep4 1 H\n", encoding="utf-8")
+
+    fake_torchnep.train_nep = fake_train_nep
+    monkeypatch.setitem(sys.modules, "torchnep", fake_torchnep)
+    with pytest.raises(RuntimeError, match="non-integer epoch"):
+        adapter.train()
