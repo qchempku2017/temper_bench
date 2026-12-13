@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 
-from temper.mlff.pipeline.runner import make_test_manifests
+from temper.mlff.pipeline.runner import make_evaluation_manifests
 
 import pytest
 import numpy as np
@@ -58,7 +58,7 @@ def test_prepare_after_relocation_without_original_inputs(
         == finetune_training_unit.training_unit_id
     )
     assert (remote / "training_inputs/run.sh").is_file() == (family != "nep89")
-    tests = make_test_manifests(adapter.bundle, bundle_root=remote)
+    tests = make_evaluation_manifests(adapter.bundle, bundle_root=remote)
     assert all(
         (remote / test.execution_input_path).is_file() for test in tests
     )
@@ -227,8 +227,8 @@ def test_runner_trains_then_evaluates_from_another_directory(
     )
     summary = json.loads((target / "results.json").read_text())
     assert summary["status"] == "completed"
-    assert len(summary["test_manifests"]) == len(unit.test_sets)
-    with np.load(target / summary["test_manifests"][0]["prediction_path"], allow_pickle=False) as saved:
+    assert len(summary["evaluation_manifests"]) == len(unit.test_sets)
+    with np.load(target / summary["evaluation_manifests"][0]["prediction_path"], allow_pickle=False) as saved:
         assert "_metadata" not in saved.files
     assert "temper-bench" in summary["package_versions"]
     assert summary["training_wall_time_seconds"] is not None if finetune else (
@@ -413,7 +413,7 @@ def test_training_failure_does_not_start_testing(
     monkeypatch.setattr(adapter_base.subprocess, "run", fail)
     monkeypatch.setattr(
         runner,
-        "run_test",
+        "run_evaluation",
         lambda path: pytest.fail("Testing ran after failed training"),
     )
     with pytest.raises(subprocess.CalledProcessError):
@@ -446,7 +446,7 @@ def test_bundle_owns_test_configuration_after_serialization(
         mlff_spec=mlff_spec_factory("mace"),
     ).write_submit_folder(tmp_path / "job")[0]
     bundle = MLFFTrainBundle.from_json_file(target / "bundle.json")
-    tests = make_test_manifests(bundle, bundle_root=target)
+    tests = make_evaluation_manifests(bundle, bundle_root=target)
     # Changing an installed builder's default cannot change a packaged
     # model path.
     monkeypatch.setattr(
@@ -465,7 +465,7 @@ def test_bundle_owns_test_configuration_after_serialization(
         == adapter.trained_model_path
         == "training_outputs/finetuned_mace.model"
     )
-    assert tests == make_test_manifests(adapter.bundle, bundle_root=target)
+    assert tests == make_evaluation_manifests(adapter.bundle, bundle_root=target)
 
 
 @pytest.mark.parametrize("run_seed", [42, 23])

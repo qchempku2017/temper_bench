@@ -10,7 +10,7 @@ from temper.schemas.mlff_spec import (
 )
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle, MLFFBundleFiles
 from temper.schemas.mlff_experiment_result import (
-    MLFFExperimentResult, MLFFTestResult, MLFFTestManifest, MLFFExperimentManifest,
+    MLFFExperimentResult, MLFFEvaluationResult, MLFFEvaluationManifest, MLFFExperimentManifest,
 )
 from temper.schemas.train_unit import TrainingUnit, load_training_units
 
@@ -20,13 +20,13 @@ __all__ = [
     "MLFFFileLayout",
     "MLFFImplementation",
     "MLFFSpec",
-    "MLFFTestManifest",
+    "MLFFEvaluationManifest",
     "MLFFTrainBundle",
     "MLFFBundleFiles",
     "PretrainedMLFFSpec",
     "MLFFExperimentManifest",
     "MLFFExperimentResult",
-    "MLFFTestResult",
+    "MLFFEvaluationResult",
     "SplitGroup",
     "TrainingUnit",
     "load_training_units",

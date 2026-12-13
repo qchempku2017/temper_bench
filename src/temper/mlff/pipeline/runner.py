@@ -13,10 +13,10 @@ import time
 from temper.mlff.pipeline.training_adapters import mlff_adapter_factory
 from temper.mlff.pipeline.training_adapters.base import BaseMLFFAdapter
 from temper.utils.cuda import require_cuda
-from temper.mlff.pipeline.evaluate_mlff import run_test
+from temper.mlff.pipeline.evaluate_mlff import run_evaluation
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.schemas.mlff_experiment_result import (
-    MLFFExperimentManifest, MLFFTestManifest,
+    MLFFExperimentManifest, MLFFEvaluationManifest,
 )
 from temper.job_management.input_utils import verify_dataset_and_model_hashes
 from temper.utils.file_hashing import file_sha256
@@ -24,9 +24,9 @@ from temper.utils.file_hashing import file_sha256
 logger = logging.getLogger(__name__)
 
 
-def make_test_manifests(
+def make_evaluation_manifests(
     bundle: MLFFTrainBundle, *, bundle_root: str | Path | None = None,
-) -> tuple[MLFFTestManifest, ...]:
+) -> tuple[MLFFEvaluationManifest, ...]:
     """Describe each planned test with its result fields unfilled.
 
     Paths remain relative to the directory containing bundle.json,
@@ -50,7 +50,7 @@ def make_test_manifests(
 
     Returns
     -------
-    tuple[MLFFTestManifest, ...]
+    tuple[MLFFEvaluationManifest, ...]
         Independent test manifest objects pending test execution
         in TrainingUnit.test_sets order, with execution input and prediction
         paths, reference checksums, requested properties and units.
@@ -75,7 +75,7 @@ def make_test_manifests(
     root = (
         None if bundle_root is None else Path(bundle_root).expanduser().resolve()
     )
-    manifests: list[MLFFTestManifest] = []
+    manifests: list[MLFFEvaluationManifest] = []
     for filename in bundle.training_unit.test_sets:
         has_stress = bundle.training_unit.has_stress(filename)
         properties: list[Literal["energy", "forces", "stress"]] = [
@@ -93,7 +93,7 @@ def make_test_manifests(
                 )
             checksum = file_sha256(root / execution_input_path)
         manifests.append(
-            MLFFTestManifest(
+            MLFFEvaluationManifest(
                 dataset_id=filename,
                 source_domain=bundle.training_unit.domain,
                 source_filename=filename,  # Original file name as in training_unit.test_sets.
@@ -146,13 +146,13 @@ def create_result_manifest(
         If bundle.json or a reference without a recorded checksum is unreadable.
     """
     root = root.expanduser().resolve()
-    tests = make_test_manifests(bundle, bundle_root=root)
+    tests = make_evaluation_manifests(bundle, bundle_root=root)
     return MLFFExperimentManifest(
         bundle_sha256=file_sha256(root / "bundle.json"),
         training_status=(
             "pending" if bundle.unit_type == "finetune" else "not_applicable"
         ),
-        test_manifests=tests,
+        evaluation_manifests=tests,
     )
 
 
@@ -363,12 +363,12 @@ def run_pipeline(bundle_path: str | Path) -> None:
         logger.info("Evaluating bundle %s (%s)", bundle.mlff_train_bundle_id, adapter.spec.mlff_type)
         try:
             adapter.prepare_evaluation()
-            run_test(
+            run_evaluation(
                 manifest, bundle_root=adapter.root,
             )
         finally:
             adapter.cleanup_evaluation()
-        if any(result.status != "completed" for result in manifest.test_manifests):
+        if any(result.status != "completed" for result in manifest.evaluation_manifests):
             raise RuntimeError("Evaluation returned with unfinished test datasets.")
         manifest.status = "completed"
         manifest.to_json_file(path.parent / "results.json")

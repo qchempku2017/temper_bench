@@ -11,7 +11,7 @@ from ruamel.yaml import YAML
 
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle, MLFFBundleFiles
 from temper.mlff.pipeline import runner, evaluate_mlff
-from temper.mlff.pipeline.runner import create_result_manifest, make_test_manifests
+from temper.mlff.pipeline.runner import create_result_manifest, make_evaluation_manifests
 from test_mlff_runtime import FakeCalculator
 
 
@@ -61,8 +61,8 @@ def test_adapters_use_recorded_paths_instead_of_rebuilding_defaults(
     monkeypatch.chdir(tmp_path)
     adapter = runner.prepare_bundle(remote / "bundle.json")
     inputs, outputs = files.training_input_files, files.training_output_files
-    tests = make_test_manifests(adapter.bundle, bundle_root=remote)
-    assert tests == make_test_manifests(bundle, bundle_root=remote)
+    tests = make_evaluation_manifests(adapter.bundle, bundle_root=remote)
+    assert tests == make_evaluation_manifests(bundle, bundle_root=remote)
     assert all(
         (remote / test.execution_input_path).is_file() for test in tests
     )
@@ -192,7 +192,7 @@ def test_evaluation_resolves_paths_from_explicit_root(
     relocated = tmp_path / "elsewhere.json"
     manifest.to_json_file(relocated)
     manifest = type(manifest).from_json_file(relocated)
-    evaluate_mlff.run_test(manifest, bundle_root=target)
+    evaluate_mlff.run_evaluation(manifest, bundle_root=target)
     for path in bundle.files.test_output_files.values():
         assert (target / path).is_file()
 

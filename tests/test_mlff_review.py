@@ -6,7 +6,7 @@ from pathlib import Path
 from types import ModuleType
 import sys
 
-from temper.mlff.pipeline.runner import make_test_manifests
+from temper.mlff.pipeline.runner import make_evaluation_manifests
 
 import pytest
 from pydantic import ValidationError
@@ -82,7 +82,7 @@ def test_manifest_matches_results_and_native_inputs(
     target, packaged = bundle.write_submit_folder(tmp_path / "job")
     files = packaged.files
     adapter = runner.prepare_bundle(target / "bundle.json")
-    tests = make_test_manifests(packaged, bundle_root=target)
+    tests = make_evaluation_manifests(packaged, bundle_root=target)
     assert files.result_manifest == "results.json"
     for test in tests:
         assert test.prediction_path == files.test_output_files[test.dataset_id]
@@ -204,7 +204,7 @@ def test_deepmd_freezes_for_evaluation_and_cleans_up(
         assert temporary.is_file()
         if failure == "evaluate":
             raise RuntimeError("evaluate failed")
-        for entry in manifest.test_manifests:
+        for entry in manifest.evaluation_manifests:
             output = target / entry.prediction_path
             output.write_bytes(b"predictions")
             entry.status = "completed"
@@ -212,7 +212,7 @@ def test_deepmd_freezes_for_evaluation_and_cleans_up(
 
     monkeypatch.setattr(adapter_type, "train", train)
     monkeypatch.setattr(deepmd.subprocess, "run", freeze)
-    monkeypatch.setattr(runner, "run_test", evaluate)
+    monkeypatch.setattr(runner, "run_evaluation", evaluate)
     if failure:
         with pytest.raises(RuntimeError, match=failure):
             runner.run_pipeline(target / "bundle.json")

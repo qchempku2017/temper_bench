@@ -4,7 +4,7 @@ Calculator."""
 from __future__ import annotations
 
 from temper.mlff.pipeline.calculators import build_calculator
-from temper.schemas.mlff_experiment_result import MLFFExperimentManifest, MLFFTestManifest
+from temper.schemas.mlff_experiment_result import MLFFExperimentManifest, MLFFEvaluationManifest
 from temper.results_loading.manifest_io import load_bundle_from_manifest
 from temper.utils.file_paths import resolve_path_in_bundle
 from temper._version import __version__
@@ -53,7 +53,7 @@ def _evaluate_dataset(
     *,
     bundle_root: Path,
     calculator: Calculator,
-    manifest: MLFFTestManifest,
+    manifest: MLFFEvaluationManifest,
 ) -> None:
     """Write predictions and fill one test's result fields after success."""
     logger.info("Evaluating dataset %s", manifest.dataset_id)
@@ -135,7 +135,7 @@ def _evaluate_dataset(
     manifest.status = "completed"
 
 
-def run_test(
+def run_evaluation(
     manifest: MLFFExperimentManifest, *, bundle_root: str | Path,
 ) -> None:
     """Evaluate the manifest's datasets using its referenced bundle settings.
@@ -203,7 +203,7 @@ def run_test(
         if item.kind == "python_distribution"
     )
     manifest.status = "running"
-    for test in manifest.test_manifests:
+    for test in manifest.evaluation_manifests:
         test.status = "pending"
         test.prediction_sha256 = None
         test.wall_time_seconds = None

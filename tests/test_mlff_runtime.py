@@ -15,12 +15,12 @@ from ase.calculators.calculator import Calculator, all_changes
 from ase.io import read, write
 from collections.abc import Callable
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
-from temper.schemas.mlff_experiment_result import MLFFExperimentManifest, MLFFTestManifest
+from temper.schemas.mlff_experiment_result import MLFFExperimentManifest, MLFFEvaluationManifest
 from temper.schemas.mlff_spec import MLFFSpec
 from temper.schemas.train_unit import TrainingUnit
 
-from temper.mlff.pipeline import evaluate_mlff as run_test
-from temper.mlff.pipeline.runner import create_result_manifest, make_test_manifests
+from temper.mlff.pipeline import evaluate_mlff as evaluation
+from temper.mlff.pipeline.runner import create_result_manifest, make_evaluation_manifests
 from temper.utils.file_hashing import file_sha256
 
 
@@ -91,7 +91,7 @@ def _write_runtime_manifest(
 def _install_fake_adapter(monkeypatch: pytest.MonkeyPatch, calculator: Calculator) -> None:
     module = ModuleType("calculator")
     module.build_calculator = lambda **kwargs: calculator
-    monkeypatch.setattr(run_test, "build_calculator", module.build_calculator)
+    monkeypatch.setattr(evaluation, "build_calculator", module.build_calculator)
 
 
 @pytest.mark.parametrize("recorded_hashes", [False, True])
@@ -118,7 +118,7 @@ def test_pending_manifests_preserve_bundle_and_roundtrip(
         mlff_spec=mlff_spec_factory("mace", with_training=False),
     )
     with pytest.raises(ValueError, match="not been packaged"):
-        make_test_manifests(bundle)
+        make_evaluation_manifests(bundle)
     root, packaged = bundle.write_submit_folder(tmp_path / "run")
     if not recorded_hashes:
         data = packaged.model_dump(exclude={"mlff_train_bundle_id"})
@@ -130,12 +130,12 @@ def test_pending_manifests_preserve_bundle_and_roundtrip(
         packaged.to_json_file(root / "bundle.json", context={"verify_files": False})
     before = packaged.model_dump()
     if recorded_hashes:
-        tests = make_test_manifests(packaged)
+        tests = make_evaluation_manifests(packaged)
     else:
         with pytest.raises(ValueError, match="bundle_root is required"):
-            make_test_manifests(packaged)
-        tests = make_test_manifests(packaged, bundle_root=root)
-    assert all(isinstance(test, MLFFTestManifest) for test in tests)
+            make_evaluation_manifests(packaged)
+        tests = make_evaluation_manifests(packaged, bundle_root=root)
+    assert all(isinstance(test, MLFFEvaluationManifest) for test in tests)
     for test in tests:
         assert test.status == "pending"
         assert test.prediction_sha256 is None
@@ -143,13 +143,13 @@ def test_pending_manifests_preserve_bundle_and_roundtrip(
         assert test.reference_sha256 == file_sha256(root / test.execution_input_path)
         assert not (root / test.prediction_path).exists()
     manifest = create_result_manifest(packaged, root)
-    assert manifest.test_manifests == tests
+    assert manifest.evaluation_manifests == tests
     manifest.to_json_file(root / "results.json")
     restored = MLFFExperimentManifest.from_json_file(root / "results.json")
     assert restored == manifest
-    assert restored.load_results(base_dir=root).test_results == ()
+    assert restored.load_results(base_dir=root).evaluation_results == ()
     tests[0].units["energy"] = "changed"
-    assert manifest.test_manifests[0].units["energy"] == "eV"
+    assert manifest.evaluation_manifests[0].units["energy"] == "eV"
     assert packaged.model_dump() == before
 
 
@@ -207,18 +207,18 @@ def test_evaluation_uses_shared_bundle_settings(
         assert model == expected_model and model.is_file()
         assert parameters == {"custom": 17}
         saved = MLFFExperimentManifest.from_json_file(root / "results.json")
-        assert all(test.status == "pending" for test in saved.test_manifests)
+        assert all(test.status == "pending" for test in saved.evaluation_manifests)
         calls.append(identifier)
         return FakeCalculator()
 
-    monkeypatch.setattr(run_test, "build_calculator", calculator)
+    monkeypatch.setattr(evaluation, "build_calculator", calculator)
     monkeypatch.chdir(tmp_path)
     restored = MLFFExperimentManifest.from_json_file(root / "results.json")
-    run_test.run_test(restored, bundle_root=root)
+    evaluation.run_evaluation(restored, bundle_root=root)
     assert calls == [family]
     assert restored.status == "completed"
     assert restored.training_wall_time_seconds == (2.5 if finetune else None)
-    assert len(restored.load_results(base_dir=root).test_results) == len(unit.test_sets)
+    assert len(restored.load_results(base_dir=root).evaluation_results) == len(unit.test_sets)
 
 
 @pytest.mark.parametrize("recorded_hashes", [False, True])
@@ -258,19 +258,19 @@ def test_evaluation_checks_manifest_hashes_before_each_dataset(
     manifest = create_result_manifest(bundle, root)
     manifest.to_json_file(root / "results.json")
     manifest = MLFFExperimentManifest.from_json_file(root / "results.json")
-    second = manifest.test_manifests[1]
+    second = manifest.evaluation_manifests[1]
     (root / second.execution_input_path).write_bytes(b"changed reference")
     _install_fake_adapter(monkeypatch, FakeCalculator())
     with pytest.raises(ValueError, match="Test dataset bytes changed: test_cross.extxyz"):
-        run_test.run_test(manifest, bundle_root=root)
+        evaluation.run_evaluation(manifest, bundle_root=root)
     saved = MLFFExperimentManifest.from_json_file(root / "results.json")
     assert saved.status == "failed"
-    assert [test.status for test in saved.test_manifests] == ["completed", "failed"]
-    assert saved.test_manifests[0].prediction_sha256 is not None
-    assert saved.test_manifests[0].wall_time_seconds is not None
-    assert saved.test_manifests[1].prediction_sha256 is None
-    assert saved.test_manifests[1].wall_time_seconds is None
-    assert len(saved.load_results(base_dir=root).test_results) == 1
+    assert [test.status for test in saved.evaluation_manifests] == ["completed", "failed"]
+    assert saved.evaluation_manifests[0].prediction_sha256 is not None
+    assert saved.evaluation_manifests[0].wall_time_seconds is not None
+    assert saved.evaluation_manifests[1].prediction_sha256 is None
+    assert saved.evaluation_manifests[1].wall_time_seconds is None
+    assert len(saved.load_results(base_dir=root).evaluation_results) == 1
 
 
 def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
@@ -294,10 +294,10 @@ def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
     tmp_path, manifest = _write_runtime_manifest(tmp_path, zeroshot_training_unit, mlff_spec_factory)
     _install_fake_adapter(monkeypatch, FakeCalculator())
     with pytest.raises(TypeError, match="manifest"):
-        run_test.run_test(bundle_root=tmp_path)
-    run_test.run_test(manifest, bundle_root=tmp_path)
+        evaluation.run_evaluation(bundle_root=tmp_path)
+    evaluation.run_evaluation(manifest, bundle_root=tmp_path)
     assert manifest.status == "completed"
-    assert all(entry.status == "completed" for entry in manifest.test_manifests)
+    assert all(entry.status == "completed" for entry in manifest.evaluation_manifests)
 
     with np.load(
         tmp_path / "testing_outputs" / "test_own.npz", allow_pickle=False
@@ -329,7 +329,7 @@ def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
         np.testing.assert_array_equal(data["atom_offsets"], [0, 2])
 
     recorded = MLFFExperimentManifest.from_json_file(tmp_path / "results.json")
-    first_test = recorded.test_manifests[0]
+    first_test = recorded.evaluation_manifests[0]
     assert first_test.dataset_id == "test_own.extxyz"
     assert first_test.source_filename == "test_own.extxyz"
     assert first_test.requested_properties == ("energy", "forces", "stress")
@@ -342,15 +342,15 @@ def test_generic_runner_preserves_frames_and_writes_ragged_arrays(
     assert "temper-bench" in recorded.package_versions
     loaded = recorded.load_results(base_dir=tmp_path)
     assert loaded.package_versions == recorded.package_versions
-    assert loaded.test_results[0].manifest == first_test
-    np.testing.assert_array_equal(loaded.test_results[0].predictions["energies"], [1.0, 2.0])
+    assert loaded.evaluation_results[0].manifest == first_test
+    np.testing.assert_array_equal(loaded.evaluation_results[0].predictions["energies"], [1.0, 2.0])
 
     summary = json.loads(
         (tmp_path / "results.json").read_text(
             encoding="utf-8"
         )
     )
-    assert [item["dataset_id"] for item in summary["test_manifests"]] == [
+    assert [item["dataset_id"] for item in summary["evaluation_manifests"]] == [
         "test_own.extxyz",
         "test_cross.extxyz",
     ]
@@ -376,7 +376,7 @@ def test_generic_runner_omits_stress_when_not_requested(
     """
     tmp_path, manifest = _write_runtime_manifest(tmp_path, zeroshot_training_unit, mlff_spec_factory, stress=False)
     _install_fake_adapter(monkeypatch, FakeCalculator())
-    run_test.run_test(manifest, bundle_root=tmp_path)
+    evaluation.run_evaluation(manifest, bundle_root=tmp_path)
 
     with np.load(
         tmp_path / "testing_outputs" / "test_own.npz", allow_pickle=False
@@ -384,9 +384,9 @@ def test_generic_runner_omits_stress_when_not_requested(
         assert "stresses" not in data.files
         assert "_metadata" not in data.files
     recorded = MLFFExperimentManifest.from_json_file(tmp_path / "results.json")
-    assert recorded.test_manifests[0].units["stress"] is None
-    assert recorded.test_manifests[0].requested_properties == ("energy", "forces")
-    assert "stresses" not in recorded.load_results(base_dir=tmp_path).test_results[0].predictions
+    assert recorded.evaluation_manifests[0].units["stress"] is None
+    assert recorded.evaluation_manifests[0].requested_properties == ("energy", "forces")
+    assert "stresses" not in recorded.load_results(base_dir=tmp_path).evaluation_results[0].predictions
 
 
 def test_generic_runner_reports_unsupported_stress_with_dataset_and_frame(
@@ -397,7 +397,7 @@ def test_generic_runner_reports_unsupported_stress_with_dataset_and_frame(
     tmp_path, manifest = _write_runtime_manifest(tmp_path, zeroshot_training_unit, mlff_spec_factory, stress=True)
     _install_fake_adapter(monkeypatch, NoStressCalculator())
     with pytest.raises(RuntimeError, match="test_own.extxyz frame 0"):
-        run_test.run_test(manifest, bundle_root=tmp_path)
+        evaluation.run_evaluation(manifest, bundle_root=tmp_path)
 
 
 def test_generic_runner_rejects_dataset_escape(
@@ -407,7 +407,7 @@ def test_generic_runner_rejects_dataset_escape(
     tmp_path, manifest = _write_runtime_manifest(tmp_path, zeroshot_training_unit, mlff_spec_factory, stress=False)
     outside = tmp_path.parent / "outside.extxyz"
     write(outside, Atoms("H"), format="extxyz")
-    manifest.test_manifests[0].execution_input_path = "../outside.extxyz"
+    manifest.evaluation_manifests[0].execution_input_path = "../outside.extxyz"
     _install_fake_adapter(monkeypatch, FakeCalculator())
     with pytest.raises(ValueError, match="does not match its bundle"):
-        run_test.run_test(manifest, bundle_root=tmp_path)
+        evaluation.run_evaluation(manifest, bundle_root=tmp_path)

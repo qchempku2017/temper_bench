@@ -8,7 +8,7 @@ import json
 import shutil
 from pathlib import Path
 
-from temper.mlff.pipeline.runner import make_test_manifests
+from temper.mlff.pipeline.runner import make_evaluation_manifests
 
 import pytest
 from ase.io import write
@@ -149,7 +149,7 @@ def test_zeroshot_writes_fixed_copied_inputs(
         assert not copied.is_symlink()
 
     packaged = MLFFTrainBundle.from_json_file(target / "bundle.json")
-    tests = make_test_manifests(packaged, bundle_root=target)
+    tests = make_evaluation_manifests(packaged, bundle_root=target)
     assert packaged.mlff_train_bundle_id == bundle.mlff_train_bundle_id
     assert [entry.source_filename for entry in tests] == list(
         zeroshot_training_unit.test_sets
@@ -347,7 +347,7 @@ def test_no_stress_is_omitted_from_training_and_each_test(
         (target / "training_inputs" / "mace.yaml").read_text()
     )
     packaged = MLFFTrainBundle.from_json_file(target / "bundle.json")
-    testing = make_test_manifests(packaged, bundle_root=target)
+    testing = make_evaluation_manifests(packaged, bundle_root=target)
     assert training["stress_weight"] == 0.0
     assert all(
         dataset.requested_properties == ("energy", "forces")
@@ -663,7 +663,7 @@ def test_writer_uses_configured_submit_directories(
     assert not (target / "runtime").exists()
     packaged = MLFFTrainBundle.from_json_file(target / "bundle.json")
     assert packaged.files.result_manifest == "results.json"
-    tests = make_test_manifests(packaged, bundle_root=target)
+    tests = make_evaluation_manifests(packaged, bundle_root=target)
     assert tests[0].execution_input_path == "inputs/datasets/test_own.extxyz"
     assert "config" not in packaged.files.test_input_files
 

@@ -22,7 +22,7 @@ TrainingStatus = Literal[
 ]
 
 
-class MLFFTestManifest(MSONableModel):
+class MLFFEvaluationManifest(MSONableModel):
     """Describe one planned test and record its results after evaluation.
 
     A pending record supplies the dataset path and checksum, requested
@@ -128,7 +128,7 @@ class MLFFExperimentManifest(MSONableModel):
         Successful adapter.train() duration in seconds. Separate preparation,
         evaluation and transfers are excluded. None means no completed
         measurement; a later evaluation failure does not erase this value.
-    test_manifests : tuple[MLFFTestManifest, ...]
+    evaluation_manifests : tuple[MLFFEvaluationManifest, ...]
         Test instructions and results in evaluation order, including
         unfinished tests. The runner writes pending entries before execution
         and updates them after each test without a separate test-config file.
@@ -153,7 +153,7 @@ class MLFFExperimentManifest(MSONableModel):
     attempt_name: str | None = None
     training_status: TrainingStatus = "unavailable"
     training_wall_time_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
-    test_manifests: tuple[MLFFTestManifest, ...]
+    evaluation_manifests: tuple[MLFFEvaluationManifest, ...]
     package_versions: dict[str, str | None] = Field(default_factory=dict)
 
     @field_validator("bundle_path")
@@ -166,10 +166,10 @@ class MLFFExperimentManifest(MSONableModel):
     def _check_state(self) -> Self:
         if (self.training_status == "completed") != (self.training_wall_time_seconds is not None):
             raise ValueError("Only completed training has a duration.")
-        keys = [entry.dataset_id for entry in self.test_manifests]
+        keys = [entry.dataset_id for entry in self.evaluation_manifests]
         if not keys or len(keys) != len(set(keys)):
             raise ValueError("Test dataset keys must be nonempty and unique.")
-        if self.status == "completed" and any(t.status != "completed" for t in self.test_manifests):
+        if self.status == "completed" and any(t.status != "completed" for t in self.evaluation_manifests):
             raise ValueError("Completed manifest contains unfinished tests.")
         return self
 
@@ -218,7 +218,7 @@ class MLFFExperimentManifest(MSONableModel):
 
 
 @dataclass(frozen=True)
-class MLFFTestResult:
+class MLFFEvaluationResult:
     """Hold the checked numerical data for one completed test.
 
     Not persistent. Loaded from an MLFFExperimentManifest upon request and
@@ -226,7 +226,7 @@ class MLFFTestResult:
 
     Parameters
     ----------
-    manifest : MLFFTestManifest
+    manifest : MLFFEvaluationManifest
         Original names, relative file locations, checksums, properties, units
         and measured evaluation duration. No numerical arrays are stored here.
     frames : tuple[ase.Atoms, ...]
@@ -239,7 +239,7 @@ class MLFFTestResult:
 
     Attributes
     ----------
-    manifest : MLFFTestManifest
+    manifest : MLFFEvaluationManifest
         The corresponding manifest used to build this result, including the
         test dataset domain, filename, checksums, units and evaluation duration,
         kept separately from the loaded scientific values.
@@ -251,7 +251,7 @@ class MLFFTestResult:
         Integer array boundaries and exported frame order.
     """
 
-    manifest: MLFFTestManifest
+    manifest: MLFFEvaluationManifest
     frames: tuple[Atoms, ...]
     predictions: dict[str, NDArray[np.float64]]
     references: dict[str, NDArray[np.float64]]
@@ -282,7 +282,7 @@ class MLFFExperimentResult:
     training_wall_time_seconds : float or None
         Successful training-call duration in seconds. None means unavailable,
         not zero. Separate preparation, testing and transfers are excluded.
-    test_results : tuple[MLFFTestResult, ...]
+    evaluation_results : tuple[MLFFEvaluationResult, ...]
         Selected completed tests, in report order. Empty for metadata-only loading.
     file_sha256 : dict[str, str]
         Saved output checksums keyed by paths relative to the result JSON.
@@ -302,7 +302,7 @@ class MLFFExperimentResult:
         Identity of the execution attempt, when recorded.
     training_wall_time_seconds : float or None
         Completed training duration, preserved even if a later test failed.
-    test_results : tuple[MLFFTestResult, ...]
+    evaluation_results : tuple[MLFFEvaluationResult, ...]
         Loaded test data; omitted or unfinished tests are not represented as
         empty arrays. The manifest still describes all named tests.
     file_sha256 : dict[str, str]
@@ -316,6 +316,6 @@ class MLFFExperimentResult:
     attempt_name: str | None
     training_status: TrainingStatus
     training_wall_time_seconds: float | None
-    test_results: tuple[MLFFTestResult, ...]
+    evaluation_results: tuple[MLFFEvaluationResult, ...]
     file_sha256: dict[str, str]
     package_versions: dict[str, str | None]

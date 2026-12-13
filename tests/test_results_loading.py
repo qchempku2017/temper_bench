@@ -19,7 +19,7 @@ from temper.mlff.pipeline import runner
 from temper.mlff.pipeline.training_adapters.mace import MACEAdapter
 from temper.schemas.mlff_spec import MLFFSpec
 from temper.schemas.mlff_experiment_result import (
-    MLFFExperimentResult, MLFFTestResult, MLFFTestManifest, MLFFExperimentManifest,
+    MLFFExperimentResult, MLFFEvaluationResult, MLFFEvaluationManifest, MLFFExperimentManifest,
 )
 from temper.mlff.pipeline.runner import create_result_manifest
 from temper.results_loading.manifest_io import load_bundle_from_manifest
@@ -32,15 +32,15 @@ from temper.schemas.train_unit import TrainingUnit
 from temper.utils.file_hashing import file_sha256
 
 
-def _load_test(path: Path, dataset_id: str, *, require_finite: bool = True) -> MLFFTestResult:
+def _load_test(path: Path, dataset_id: str, *, require_finite: bool = True) -> MLFFEvaluationResult:
     manifest = MLFFExperimentManifest.from_json_file(path).load_results(base_dir=path.parent, require_finite=require_finite)
-    return next(result for result in manifest.test_results if result.manifest.dataset_id == dataset_id)
+    return next(result for result in manifest.evaluation_results if result.manifest.dataset_id == dataset_id)
 
 def _outputs(root: Path, bundle: MLFFTrainBundle) -> None:
     assert bundle.files is not None
     path = root / "results.json"
     report = MLFFExperimentManifest.from_json_file(path) if path.exists() else create_result_manifest(bundle, root)
-    for index, entry in enumerate(report.test_manifests):
+    for index, entry in enumerate(report.evaluation_manifests):
         frames = read(root / entry.execution_input_path, index=":")
         counts = np.array([len(a) for a in frames])
         arrays = {
@@ -148,8 +148,8 @@ def test_original_filenames_and_root_survive_packaging(
     monkeypatch.chdir(root)
     manifest = MLFFExperimentManifest.from_json_file(root / "results.json")
     result = manifest.load_results(base_dir=root)
-    assert tuple(test.manifest.dataset_id for test in result.test_results) == filenames
-    assert [len(test.frames) for test in result.test_results] == [2, 1]
+    assert tuple(test.manifest.dataset_id for test in result.evaluation_results) == filenames
+    assert [len(test.frames) for test in result.evaluation_results] == [2, 1]
 
 
 def test_cleanup_relocation_preserves_named_data(saved_result: Path) -> None:
@@ -202,7 +202,7 @@ def test_rejects_invalid_results(saved_result: Path, damage: str) -> None:
         File change or numerical inconsistency introduced by this case.
     """
     report = json.loads(saved_result.read_text())
-    dataset = report["test_manifests"][0]
+    dataset = report["evaluation_manifests"][0]
     root = saved_result.parent
     if damage == "reference":
         saved_manifest = MLFFExperimentManifest.from_json_file(saved_result)
@@ -262,7 +262,7 @@ def test_shared_bytes_keep_distinct_dataset_names(saved_result: Path) -> None:
     root, packaged = replacement.write_submit_folder(saved_result.parent.parent / "same_bytes")
     _outputs(root, packaged)
     path = root / "results.json"
-    datasets = MLFFExperimentManifest.from_json_file(path).test_manifests
+    datasets = MLFFExperimentManifest.from_json_file(path).evaluation_manifests
     assert datasets[0].reference_sha256 == datasets[1].reference_sha256
     assert datasets[0].execution_input_path != datasets[1].execution_input_path
     assert datasets[0].source_filename != datasets[1].source_filename
@@ -399,12 +399,12 @@ def test_training_time_survives_evaluation_failure(
     def evaluate(manifest: MLFFExperimentManifest, *, bundle_root: Path) -> None:
         if failure == "evaluation":
             raise RuntimeError("evaluation failed")
-        for entry in manifest.test_manifests:
+        for entry in manifest.evaluation_manifests:
             entry.status = "completed"
             entry.prediction_sha256 = file_sha256(root / entry.prediction_path)
 
     monkeypatch.setattr(MACEAdapter, "train", train)
-    monkeypatch.setattr(runner, "run_test", evaluate)
+    monkeypatch.setattr(runner, "run_evaluation", evaluate)
     if failure is None:
         runner.run_pipeline(root / "bundle.json")
     else:
@@ -452,9 +452,9 @@ def test_zero_shot_without_stress_or_training_time(
     monkeypatch.setattr(runner, "require_cuda", lambda: None)
     def evaluate(manifest: MLFFExperimentManifest, *, bundle_root: Path) -> None:
         _outputs(root, packaged)
-        manifest.test_manifests = MLFFExperimentManifest.from_json_file(root / "results.json").test_manifests
+        manifest.evaluation_manifests = MLFFExperimentManifest.from_json_file(root / "results.json").evaluation_manifests
 
-    monkeypatch.setattr(runner, "run_test", evaluate)
+    monkeypatch.setattr(runner, "run_evaluation", evaluate)
     monkeypatch.setattr(MACEAdapter, "train", lambda *args: pytest.fail("Zero-shot trained"))
     runner.run_pipeline(root / "bundle.json")
     assert not list(root.rglob("training_result.json"))
@@ -479,7 +479,7 @@ def test_missing_references_and_incomplete_results_are_explicit(saved_result: Pa
     recipe = MLFFExperimentManifest.from_json_file(saved_result)
     saved_manifest = MLFFExperimentManifest.from_json_file(saved_result)
     unit = load_bundle_from_manifest(saved_manifest, saved_result.parent).training_unit
-    unit.resolve_local_dataset_path(recipe.test_manifests[0].source_filename).unlink()
+    unit.resolve_local_dataset_path(recipe.evaluation_manifests[0].source_filename).unlink()
     with pytest.raises(ValueError, match="incomplete"):
         verify_result_manifest(saved_result, successful=True)
     with pytest.raises(ValueError, match="does not exist"):
@@ -500,7 +500,7 @@ def test_unknown_versions_and_escaping_paths_are_rejected(saved_result: Path) ->
     write_json_atomically(saved_result, changed)
     with pytest.raises(ValueError):
         MLFFExperimentManifest.from_json_file(saved_result)
-    original["test_manifests"][0]["execution_input_path"] = "../outside.extxyz"
+    original["evaluation_manifests"][0]["execution_input_path"] = "../outside.extxyz"
     write_json_atomically(saved_result, original)
     with pytest.raises(ValueError):
         MLFFExperimentManifest.from_json_file(saved_result)
@@ -568,7 +568,7 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
         manifest = MLFFExperimentManifest.from_json_file(saved_result)
         bundle = load_bundle_from_manifest(manifest, saved_result.parent)
     before = manifest.as_dict()
-    assert "test_manifests" in before and "test_results" not in before
+    assert "evaluation_manifests" in before and "evaluation_results" not in before
     assert isinstance(manifest, MSONableModel)
     assert json.loads(saved_result.read_text(encoding="utf-8")) == manifest.to_dict()
     assert MLFFExperimentManifest.from_dict(before).as_dict() == before
@@ -578,7 +578,7 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
     restored = MLFFExperimentManifest.from_json_file(copy_path)
     restored.to_json_file(copy_path)
     assert MLFFExperimentManifest.from_json_file(copy_path).as_dict() == before
-    assert all(isinstance(t, MLFFTestManifest) for t in manifest.test_manifests)
+    assert all(isinstance(t, MLFFEvaluationManifest) for t in manifest.evaluation_manifests)
     assert "bundle" not in before and "result_path" not in before
     monty_path = saved_result.with_name("monty_results.json")
     dumpfn(manifest, monty_path)
@@ -591,19 +591,19 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
     assert isinstance(bundle, MLFFTrainBundle)
     assert not hasattr(manifest, "bundle")
     assert manifest.training_wall_time_seconds == 12.5
-    assert all(not hasattr(entry, "frames") for entry in manifest.test_manifests)
+    assert all(not hasattr(entry, "frames") for entry in manifest.evaluation_manifests)
     monkeypatch.chdir(saved_result.parent.parent.parent)
     loaded = manifest.load_results(base_dir=saved_result.parent)
     assert isinstance(loaded, MLFFExperimentResult)
-    assert all(isinstance(test, MLFFTestResult) for test in loaded.test_results)
-    assert all(isinstance(test.manifest, MLFFTestManifest) for test in loaded.test_results)
-    assert [test.manifest.dataset_id for test in loaded.test_results] == [
+    assert all(isinstance(test, MLFFEvaluationResult) for test in loaded.evaluation_results)
+    assert all(isinstance(test.manifest, MLFFEvaluationManifest) for test in loaded.evaluation_results)
+    assert [test.manifest.dataset_id for test in loaded.evaluation_results] == [
         "test_own.extxyz", "test_cross.extxyz",
     ]
     again = manifest.load_results(base_dir=saved_result.parent)
-    assert len(loaded.test_results) == 2
-    loaded.test_results[0].predictions["energies"][0] = 999
-    assert again.test_results[0].predictions["energies"][0] != 999
+    assert len(loaded.evaluation_results) == 2
+    loaded.evaluation_results[0].predictions["energies"][0] = 999
+    assert again.evaluation_results[0].predictions["energies"][0] != 999
     assert manifest.as_dict() == before
     assert saved_result.read_bytes() == report_bytes
     report = json.loads(report_bytes)
@@ -612,7 +612,7 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
     assert manifest.load_results(base_dir=saved_result.parent).attempt_name == before["attempt_name"]
     assert MLFFExperimentManifest.from_json_file(saved_result).load_results(base_dir=saved_result.parent).attempt_name == "changed"
     saved_result.unlink()
-    assert len(manifest.load_results(base_dir=saved_result.parent).test_results) == 2
+    assert len(manifest.load_results(base_dir=saved_result.parent).evaluation_results) == 2
 
 
 @pytest.mark.parametrize("state,duration", [
@@ -669,10 +669,10 @@ def test_runner_keeps_finished_tests_when_a_later_dataset_fails(
         assert before["training_status"] == "completed"
         assert before["training_wall_time_seconds"] is not None
         test = kwargs["manifest"]
-        assert isinstance(test, MLFFTestManifest)
+        assert isinstance(test, MLFFEvaluationManifest)
         if test.dataset_id == "test_cross.extxyz":
-            assert before["test_manifests"][0]["status"] == "completed"
-            assert before["test_manifests"][0]["wall_time_seconds"] is not None
+            assert before["evaluation_manifests"][0]["status"] == "completed"
+            assert before["evaluation_manifests"][0]["wall_time_seconds"] is not None
             assert "temper-bench" in before["package_versions"]
             raise RuntimeError("second dataset failed")
         return evaluate(**kwargs)
@@ -687,12 +687,12 @@ def test_runner_keeps_finished_tests_when_a_later_dataset_fails(
     experiment = manifest.load_results(base_dir=saved_result.parent)
     assert experiment.status == "failed"
     assert experiment.training_status == "completed"
-    assert [entry["status"] for entry in json.loads(saved_result.read_text())["test_manifests"]] == ["completed", "failed"]
-    assert len(experiment.test_results) == 1
-    assert manifest.test_manifests[1].wall_time_seconds is None
-    assert manifest.test_manifests[1].prediction_sha256 is None
-    assert experiment.test_results[0].predictions is not None
-    assert experiment.test_results[0].manifest.dataset_id == "test_own.extxyz"
+    assert [entry["status"] for entry in json.loads(saved_result.read_text())["evaluation_manifests"]] == ["completed", "failed"]
+    assert len(experiment.evaluation_results) == 1
+    assert manifest.evaluation_manifests[1].wall_time_seconds is None
+    assert manifest.evaluation_manifests[1].prediction_sha256 is None
+    assert experiment.evaluation_results[0].predictions is not None
+    assert experiment.evaluation_results[0].manifest.dataset_id == "test_own.extxyz"
     assert not list((root / "testing_outputs").glob("*.json"))
     assert not (root / "training_outputs/training_result.json").exists()
 
@@ -740,16 +740,16 @@ def test_failed_collection_downloads_partial_manifest_without_rebuilding_results
             _outputs(self.root, self.bundle)
             report = json.loads((self.root / "results.json").read_text())
             report["status"] = "failed"
-            second = report["test_manifests"][1]
+            second = report["evaluation_manifests"][1]
             second["status"] = "failed"
             second["prediction_sha256"] = None
             write_json_atomically(self.root / "results.json", report)
             self.control["remote_files"] = {
                 name: (self.root / name).read_bytes()
-                for name in ("results.json", "bundle.json", report["test_manifests"][0]["prediction_path"])
+                for name in ("results.json", "bundle.json", report["evaluation_manifests"][0]["prediction_path"])
             }
             (self.root / "results.json").unlink()
-            for entry in report["test_manifests"]:
+            for entry in report["evaluation_manifests"]:
                 (self.root / entry["prediction_path"]).unlink()
 
         def collect(self) -> dict[str, str]:
@@ -792,9 +792,9 @@ def test_failed_collection_downloads_partial_manifest_without_rebuilding_results
     manifest = MLFFExperimentManifest.from_json_file(path).load_results(base_dir=path.parent)
     assert manifest.status == "failed"
     assert manifest.training_wall_time_seconds == 12.5
-    assert manifest.test_results[0].manifest.source_filename == "test_own.extxyz"
-    assert manifest.test_results[0].predictions is not None
-    assert len(manifest.test_results) == 1
+    assert manifest.evaluation_results[0].manifest.source_filename == "test_own.extxyz"
+    assert manifest.evaluation_results[0].predictions is not None
+    assert len(manifest.evaluation_results) == 1
     assert path.read_bytes() == control["remote_files"]["results.json"]
     assert collected.downloaded_file_hashes["results.json"] == file_sha256(path)
     manager.synchronize()

@@ -138,7 +138,7 @@ def verify_result_manifest(path: str | Path, *, successful: bool) -> None:
         raise ValueError("Calculation manifest is incomplete.")
     expected = {
         test.prediction_path: test.prediction_sha256
-        for test in report.test_manifests
+        for test in report.evaluation_manifests
         if test.prediction_sha256 is not None
     }
     expected[report.bundle_path] = report.bundle_sha256

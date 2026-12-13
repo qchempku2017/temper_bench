@@ -145,7 +145,7 @@ class FakeBackend:
                 self.control["remote_results"][self.record.attempt_folder_name]
             )
             if self.control["status"] == "completed":
-                for entry in result.test_manifests:
+                for entry in result.evaluation_manifests:
                     entry.status = "completed"
                     entry.prediction_sha256 = manifest[entry.prediction_path]
                 result.status = "completed"

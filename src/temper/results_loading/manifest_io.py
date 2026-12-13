@@ -52,9 +52,9 @@ def load_bundle_from_manifest(
         raise ValueError("Result bundle has no packaged file mapping.")
     if bundle.unit_type == "zeroshot" and manifest.training_status not in ("not_applicable", "unavailable"):
         raise ValueError("Zero-shot results cannot contain training measurements.")
-    if len(manifest.test_manifests) != len(bundle.training_unit.test_sets):
+    if len(manifest.evaluation_manifests) != len(bundle.training_unit.test_sets):
         raise ValueError("Result dataset count differs from the bundle.")
-    for index, entry in enumerate(manifest.test_manifests):
+    for index, entry in enumerate(manifest.evaluation_manifests):
         key = bundle.training_unit.test_sets[index]
         if (
             entry.dataset_id != key

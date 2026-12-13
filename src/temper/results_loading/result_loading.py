@@ -9,7 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from temper.schemas.mlff_experiment_result import (
-    MLFFExperimentResult, MLFFTestResult, MLFFTestManifest, MLFFExperimentManifest,
+    MLFFExperimentResult, MLFFEvaluationResult, MLFFEvaluationManifest, MLFFExperimentManifest,
 )
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.results_loading.manifest_io import load_bundle_from_manifest
@@ -21,7 +21,7 @@ def load_results_from_manifest(
     manifest: MLFFExperimentManifest, *,
     base_dir: str | Path, require_finite: bool = True,
 ) -> MLFFExperimentResult:
-    """Load all completed test_results without caching data in the manifest.
+    """Load all completed evaluation_results without caching data in the manifest.
 
     Parameters
     ----------
@@ -44,42 +44,42 @@ def load_results_from_manifest(
         Independently loaded settings and scientific data, with package
         versions from the experiment manifest. Each test exposes its description
         and units through its manifest; NPZ files supply only numerical arrays.
-        All completed test_results are loaded in manifest order. Pending and failed
-        test_results remain described in the manifest but have no loaded result.
+        All completed evaluation_results are loaded in manifest order. Pending and failed
+        evaluation_results remain described in the manifest but have no loaded result.
 
     Raises
     ------
     ValueError
-        If original datasets for completed test_results are missing,
+        If original datasets for completed evaluation_results are missing,
         referenced files changed, or labels, units, shapes and frame order disagree.
     OSError
         If a required file cannot be read.
     """
     root = Path(base_dir).expanduser().resolve()
     bundle = load_bundle_from_manifest(manifest, root)
-    test_results = tuple(
+    evaluation_results = tuple(
         _load_test_result_from_manifest(
             bundle, entry, root=root, require_finite=require_finite,
         )
-        for entry in manifest.test_manifests if entry.status == "completed"
+        for entry in manifest.evaluation_manifests if entry.status == "completed"
     )
     return MLFFExperimentResult(
         bundle=bundle, status=manifest.status, attempt_name=manifest.attempt_name,
         training_status=manifest.training_status,
         training_wall_time_seconds=manifest.training_wall_time_seconds,
-        test_results=test_results,
+        evaluation_results=evaluation_results,
         file_sha256={entry.prediction_path: entry.prediction_sha256
-                     for entry in manifest.test_manifests if entry.prediction_sha256 is not None},
+                     for entry in manifest.evaluation_manifests if entry.prediction_sha256 is not None},
         package_versions=dict(manifest.package_versions),
     )
 
 
-def _verify_prediction_file(manifest: MLFFTestManifest, root: Path) -> Path:
+def _verify_prediction_file(manifest: MLFFEvaluationManifest, root: Path) -> Path:
     """Check a prediction file's checksum and return its resolved path.
 
     Parameters
     ----------
-    manifest : MLFFTestManifest
+    manifest : MLFFEvaluationManifest
         Test metadata containing a bundle-relative prediction_path and a
         prediction_sha256 recorded after evaluation. A missing checksum
         prevents verification.
@@ -112,9 +112,9 @@ def _verify_prediction_file(manifest: MLFFTestManifest, root: Path) -> Path:
 
 
 def _load_test_result_from_manifest(
-    bundle: MLFFTrainBundle, manifest: MLFFTestManifest,
+    bundle: MLFFTrainBundle, manifest: MLFFEvaluationManifest,
     *, root: Path, require_finite: bool,
-) -> MLFFTestResult:
+) -> MLFFEvaluationResult:
     """Load one test's predictions and original labels, checking alignment.
 
     Parameters
@@ -124,7 +124,7 @@ def _load_test_result_from_manifest(
         load_bundle_from_manifest. Its files mapping must be populated.
         Original labels are read from training_unit.root_path/domain using
         manifest.source_filename; temporary execution inputs are not used.
-    manifest : MLFFTestManifest
+    manifest : MLFFEvaluationManifest
         Completed test supplied by load_results_from_manifest, with reference
         and prediction checksums, requested properties, units, and the
         prediction-file path.
@@ -140,7 +140,7 @@ def _load_test_result_from_manifest(
 
     Returns
     -------
-    MLFFTestResult
+    MLFFEvaluationResult
         Original ASE structures and aligned prediction and reference arrays:
         energies (n_frames,) in eV, forces (total_atoms, 3) in eV/Angstrom,
         and, when requested, stresses (n_frames, 3, 3) in eV/Angstrom^3.
@@ -218,7 +218,7 @@ def _load_test_result_from_manifest(
             raise ValueError(f"Invalid reference {key} shape.")
     if require_finite and any(not np.isfinite(a).all() for a in (*predictions.values(), *references.values())):
         raise ValueError("Predictions or labels contain NaN or infinity.")
-    return MLFFTestResult(
+    return MLFFEvaluationResult(
         manifest, frames, predictions, references, offsets,
         np.asarray(arrays["frame_indices"], dtype=np.int64),
     )
