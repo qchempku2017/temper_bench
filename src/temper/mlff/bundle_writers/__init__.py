@@ -21,8 +21,9 @@ def write_submit_folder(
         object.
     target_dir : str, Path, or None
         Exact new destination directory, relative to the working directory
-        when not absolute. None allocates a readable
-        attempt.
+        when not absolute. ``None`` allocates the next numbered
+        ``attempt_NNN`` directory inside the bundle's directory under
+        ``bundle_write_root``.
     bundle_write_root : str, Path or None, optional
         Automatic layout root, relative to the current directory.
         Defaults to DEFAULT_BUNDLE_WRITE_ROOT or ./bundles. Cannot
@@ -40,29 +41,25 @@ def write_submit_folder(
     Raises
     ------
     FileExistsError
-        If target_dir already exists.
+        If ``target_dir`` already exists.
     ValueError
-        If input labels are inconsistent or a pretrained artifact has
-        changed.
+        If both destination options are supplied, inputs or identities
+        are invalid, a pretrained artifact has changed, or current
+        packaging settings differ from the bundle's existing file
+        locations.
     OSError
-        If inputs cannot be read or output files cannot be written.
+        If inputs cannot be read or the destination cannot be created or
+        written. An existing destination is never overwritten.
 
     Notes
     -----
-    Packaging copies weights into pretrained_models/, training datasets
-    into training_inputs/, and test datasets into testing_inputs/, preserving
-    original test filenames and relative subdirectories. Users must keep their
-    original split datasets unchanged at the recorded root for result loading. It
-    also writes bundle.json and run.sh at the root. Run ``bash run.sh``
-    on a host with TEMPER and the chosen backend installed. Runtime
-    preparation writes missing native configs and scripts for
-    fine-tuning, preserving existing files on repeat calls. Execution writes
-    pending test manifests to results.json, prepares
-    backend-dependent inputs and writes results under training_outputs/
-    and testing_outputs/. Zero-shot runs skip training. Directory
-    defaults can be configured before packaging; paths in the files mapping are
-    relative to the bundle root. No backend Python code is
-    copied.
+    Keep the originals at their recorded locations for analysis. The
+    packaged copies are temporary. Run ``bash run.sh`` in the new directory
+    with TEMPER and the chosen model software installed.
+
+    See Also
+    --------
+    MLFFTrainBundle.write_submit_folder : Equivalent method on a bundle.
     """
     return MLFFBundleWriter(bundle).write_submit_folder(
         target_dir, bundle_write_root=bundle_write_root

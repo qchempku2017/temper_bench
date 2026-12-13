@@ -4,17 +4,10 @@ runtime."""
 from __future__ import annotations
 
 import logging
-from temper._version import __version__
 from pathlib import Path, PurePosixPath
 import shutil
-from temper.utils.file_hashing import copy_verified, cache_dataset_hashes
-from temper.job_management.paths import (
-    normalize_bundle_root,
-    bundle_directory,
-    next_attempt,
-)
-from temper.utils.file_writing import store_lock
 
+from temper import __version__
 from temper.schemas.mlff_train_bundle import MLFFBundleFiles, MLFFTrainBundle
 from temper.utils.defaults import (
     DEFAULT_MLFF_MODELS_DIR,
@@ -23,6 +16,9 @@ from temper.utils.defaults import (
     DEFAULT_MLFF_TESTING_INPUTS_DIR,
     DEFAULT_MLFF_TESTING_OUTPUTS_DIR,
 )
+from temper.utils.file_hashing import copy_verified, cache_dataset_hashes
+from temper.utils.file_paths import normalize_long_path
+from temper.utils.file_writing import store_lock
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +71,9 @@ class MLFFBundleWriter:
         ----------
         target_dir : str, Path, or None
             Exact new directory to create, relative to the working directory
-            when not absolute. None allocates a readable
-            attempt below bundle_write_root. Existing directories are
-            never replaced.
+            when not absolute. ``None`` allocates the next numbered
+            ``attempt_NNN`` directory inside the bundle's directory below
+            ``bundle_write_root``. Existing directories are never replaced.
         bundle_write_root : str, Path or None, optional
             Root for automatic model/domain/bundle/attempt directories.
             Defaults to DEFAULT_BUNDLE_WRITE_ROOT or ./bundles, relative
@@ -93,12 +89,14 @@ class MLFFBundleWriter:
 
         Raises
         ------
+        FileExistsError
+            If ``target_dir`` already exists.
         ValueError
             If both destination options are supplied, inputs or
-            identities are invalid, or current packaging settings differ
-            from the bundle's existing file locations. Existing
-            locations must remain unchanged so all attempts can use the
-            same shared bundle.
+            identities are invalid, a pretrained artifact has changed,
+            or current packaging settings differ from the bundle's
+            existing file locations. Existing locations must remain
+            unchanged so all attempts can use the same shared bundle.
         OSError
             If inputs cannot be read or the destination cannot be
             created or written. An existing destination is never
@@ -109,6 +107,12 @@ class MLFFBundleWriter:
                 "target_dir and bundle_write_root are mutually exclusive."
             )
         if target_dir is None:
+            from temper.job_management.paths import (
+                bundle_directory,
+                normalize_bundle_root,
+                next_attempt,
+            )
+
             root = normalize_bundle_root(bundle_write_root)
             with store_lock(root):
                 return self.write_submit_folder(
@@ -116,11 +120,9 @@ class MLFFBundleWriter:
                 )
         # Reconstruct nested models so in-place edits cannot retain
         # stale IDs.
-        MLFFTrainBundle.model_validate(
-            self.bundle.model_dump(), context={"verify_files": True}
-        )
-        unit = self.bundle.training_unit
-        spec = self.bundle.mlff_spec
+        packaged = MLFFTrainBundle.model_validate(self.bundle.model_dump())
+        unit = packaged.training_unit
+        spec = packaged.mlff_spec
         layout = spec.file_layout
         logger.info(
             "Packaging bundle %s (%s, %s)",
@@ -159,6 +161,11 @@ class MLFFBundleWriter:
             if finetune
             else {}
         )
+        if unit.train_set is not None:
+            training_outputs["training_predictions"] = (
+                f"{DEFAULT_MLFF_TRAINING_OUTPUTS_DIR}/predictions/"
+                f"{PurePosixPath(unit.train_set).with_suffix('.npz')}"
+            )
         # Pack test inputs.
         testing_inputs = {
             filename: f"{DEFAULT_MLFF_TESTING_INPUTS_DIR}/{filename}"
@@ -189,10 +196,7 @@ class MLFFBundleWriter:
             test_input_files=testing_inputs,
             test_output_files=testing_outputs,
             evaluation_model=evaluation_model,
-            training_stress=unit.has_stress(unit.train_set) if unit.train_set else None,
-            test_stress=[unit.has_stress(name) for name in unit.test_sets],
         )
-        packaged = self.bundle.model_copy(deep=True)
         # Local analysis uses the original split root, regardless of where
         # the execution folder or the caller's working directory moves.
         packaged.training_unit.root_path = unit.root_path.expanduser().resolve()
@@ -206,30 +210,30 @@ class MLFFBundleWriter:
         packaged.temper_version = __version__
 
         # Write into target directory.
-        target = Path(target_dir).expanduser().absolute()
+        target = normalize_long_path(target_dir)
         target.mkdir(parents=True, exist_ok=False)
         try:
             # Write datasets.
             for filename in unit.test_sets:
-                self._copy(
+                copy_verified(
                     unit.resolve_local_dataset_path(filename),
                     target / files.test_input_files[filename],
-                    unit.dataset_sha256.get(filename),
+                    unit.dataset_sha256[filename],
                 )
             for key, filename in (
                 ("train", unit.train_set),
                 ("validation", unit.val_set),
             ):
                 if filename is not None:
-                    self._copy(
+                    copy_verified(
                         unit.resolve_local_dataset_path(filename),
                         target / files.training_input_files[key],
-                        unit.dataset_sha256.get(filename),
+                        unit.dataset_sha256[filename],
                     )
             # Check hash and write pretrained model.
             artifact = spec.pretrained_model.artifacts["model"]
             source = artifact.path.expanduser().resolve()
-            self._copy(
+            copy_verified(
                 source, target / files.pretrained_model, artifact.sha256
             )
             # Write the portable bundle record for instructing remote
@@ -239,7 +243,7 @@ class MLFFBundleWriter:
             packaged.to_json_file(target / "bundle.json")
             # One command calls pipeline.runner.run_pipeline: prepare,
             # fine-tune when requested,
-            # then evaluate_mlff.run_test for every test dataset,
+            # then evaluate_mlff.run_evaluation for every test dataset,
             # including zero-shot.
             (target / "run.sh").write_text(
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
@@ -249,7 +253,7 @@ class MLFFBundleWriter:
                 newline="\n",
             )
             (target / "run.sh").chmod(0o755)
-        except Exception:
+        except BaseException:
             shutil.rmtree(target)
             raise
 
@@ -257,16 +261,3 @@ class MLFFBundleWriter:
             "Wrote bundle %s to %s", packaged.mlff_train_bundle_id, target
         )
         return target, packaged
-
-    @staticmethod
-    def _copy(
-        source: Path, destination: Path, expected: str | None = None
-    ) -> None:
-        logger.debug("Copying %s to %s", source, destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if expected is None:
-            shutil.copy2(
-                source, destination
-            )  # Legacy local packaging remains supported.
-        else:
-            copy_verified(source, destination, expected)

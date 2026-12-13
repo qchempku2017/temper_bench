@@ -76,11 +76,8 @@ def make_test_manifests(
         None if bundle_root is None else Path(bundle_root).expanduser().resolve()
     )
     manifests: list[MLFFTestManifest] = []
-    for filename, has_stress in zip(
-        bundle.training_unit.test_sets,
-        bundle.files.test_stress,
-        strict=True,
-    ):
+    for filename in bundle.training_unit.test_sets:
+        has_stress = bundle.training_unit.has_stress(filename)
         properties: list[Literal["energy", "forces", "stress"]] = [
             "energy", "forces",
         ]
@@ -205,7 +202,7 @@ def write_configuration_files(
             not (adapter.root / path).exists() for path in native_paths
         ):
             contents.update(
-                adapter.training_file_contents(bool(files.training_stress))
+                adapter.training_file_contents(adapter.bundle.training_unit.has_stress(adapter.bundle.training_unit.train_set))
             )
     for relative, content in contents.items():
         destination = adapter.root / relative

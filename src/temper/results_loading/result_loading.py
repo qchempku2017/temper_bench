@@ -171,8 +171,7 @@ def _load_test_result_from_manifest(
         raise ValueError("Reference dataset checksum differs.")
     files = bundle.files
     assert files is not None
-    index = list(bundle.training_unit.test_sets).index(manifest.source_filename)
-    properties = ["energy", "forces"] + (["stress"] if files.test_stress[index] else [])
+    properties = ["energy", "forces"] + (["stress"] if bundle.training_unit.has_stress(manifest.source_filename) else [])
     units = {"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3" if "stress" in properties else None}
     if manifest.requested_properties != tuple(properties) or manifest.units != units:
         raise ValueError("Prediction properties or units do not match the bundle.")

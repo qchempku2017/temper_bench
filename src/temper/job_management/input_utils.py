@@ -1,10 +1,13 @@
 """Mappings for temporary copied inputs and their recorded content
 digests."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from temper.job_management.schemas.records import JobRecord
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.utils.file_hashing import file_sha256
+from temper.utils.file_paths import resolve_path_in_bundle
 
 
 def load_bundle(
@@ -14,7 +17,11 @@ def load_bundle(
     verify_files: bool = False,
     require_packaged: bool = False,
 ) -> MLFFTrainBundle:
-    """Read the shared bundle and check that it belongs to this attempt.
+    """Read the shared bundle from the bundle directory.
+
+     Every bundle may have multiple attempts.
+     Also checks whether this bundle belongs to this attempt corresponding to the provided
+     record.
 
     Parameters
     ----------
@@ -75,14 +82,19 @@ def load_bundle(
     return bundle
 
 
-def get_dataset_and_model_hashes(bundle: MLFFTrainBundle) -> dict[str, str]:
+def get_dataset_and_model_hashes(
+    bundle: MLFFTrainBundle, *, include_model: bool = True,
+) -> dict[str, str]:
     """Map packaged dataset and pretrained-model paths to recorded
     SHA-256 hashes.
 
     Parameters
     ----------
     bundle : MLFFTrainBundle
-        Packaged bundle. Datasets whose hashes have not been calculated are omitted.
+        Packaged bundle with checksums for all training, validation and test files.
+    include_model : bool, default True
+        Include pretrained weights for submission and training. When
+        evaluating a fine-tuned model, only the split files are needed.
 
     Returns
     -------
@@ -100,27 +112,23 @@ def get_dataset_and_model_hashes(bundle: MLFFTrainBundle) -> dict[str, str]:
     if files is None:
         raise ValueError("Bundle has not been packaged.")
     unit = bundle.training_unit
-    result = {
-        files.pretrained_model: (
+    result: dict[str, str] = {}
+    if include_model:
+        result[files.pretrained_model] = (
             bundle.mlff_spec.pretrained_model.artifacts["model"].sha256
         )
-    }
     for key, name in (("train", unit.train_set), ("validation", unit.val_set)):
-        if name in unit.dataset_sha256:
+        if name is not None:
             result[files.training_input_files[key]] = unit.dataset_sha256[name]
     for name in unit.test_sets:
-        if name in unit.dataset_sha256:
-            result[files.test_input_files[name]] = (
-                unit.dataset_sha256[name]
-            )
+        result[files.test_input_files[name]] = unit.dataset_sha256[name]
     return result
 
 
 def verify_dataset_and_model_hashes(
-    bundle: MLFFTrainBundle, root: Path
+    bundle: MLFFTrainBundle, root: Path, *, verify_model: bool = True,
 ) -> None:
-    """Verify hash of copied inputs without opening source-machine
-    paths.
+    """Check copied inputs without opening paths on the original workstation.
 
     Parameters
     ----------
@@ -128,15 +136,21 @@ def verify_dataset_and_model_hashes(
         Packaged bundle loaded with verify_files=False validation
         context.
     root : Path
-        Directory containing bundle.json and the copied inputs.
+        Directory containing bundle.json and the copied inputs. Relative
+        paths start at the current working directory.
+    verify_model : bool, default True
+        Also check the original pretrained weights. After fine-tuning,
+        evaluation uses the trained model and only needs the datasets.
 
     Raises
     ------
     ValueError
-        If an input's bytes no longer match the scientific bundle.
+        If the bundle is unpackaged, a path leaves the bundle directory,
+        or a copied file no longer matches its recorded checksum.
     OSError
         If a copied input cannot be read.
     """
-    for name, expected in get_dataset_and_model_hashes(bundle).items():
-        if file_sha256(root / name) != expected:
+    inputs = get_dataset_and_model_hashes(bundle, include_model=verify_model)
+    for name, expected in inputs.items():
+        if file_sha256(resolve_path_in_bundle(root, name)) != expected:
             raise ValueError(f"Packaged input changed: {name}")

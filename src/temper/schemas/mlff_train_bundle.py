@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
-from temper._version import __version__
+from pydantic import (
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+import temper
 
 from temper.schemas.base import ManagedIdentityModel, MSONableModel
 from temper.utils.file_paths import validate_submit_relative_path
@@ -18,7 +25,24 @@ _MLFF_TRAIN_BUNDLE_ID_NAMESPACE = UUID("cb75bc42-06f5-5eec-8d38-a711f707d4c2")
 
 
 def _nested_identity(value: Any) -> str:
-    """Reduce a nested persisted record to its managed identity."""
+    """Reduce a nested persisted record to its managed identity.
+
+    Parameters
+    ----------
+    value : Any
+        Nested :class:`TrainingUnit`, :class:`MLFFSpec`, or identity value.
+
+    Returns
+    -------
+    str
+        Canonical string representation of the nested record's managed UUID.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is a :class:`TrainingUnit` or :class:`MLFFSpec` whose
+        managed identity is ``None``.
+    """
     if isinstance(value, TrainingUnit):
         if value.training_unit_id is None:
             raise ValueError(
@@ -62,7 +86,8 @@ class MLFFBundleFiles(MSONableModel):
         Empty for zero-shot.
     training_output_files : dict[str, str]
         Training outputs named by purpose, including trained_model and
-        training_log. Other entries describe backend configs,
+        training_log, plus training_predictions for the complete training set.
+        Other entries describe backend configs,
         checkpoints, metrics, or directories containing them. Empty for
         zero-shot.
     test_input_files : dict[str, str]
@@ -75,11 +100,6 @@ class MLFFBundleFiles(MSONableModel):
         Temporary export made for evaluation, such as a frozen DeepMD
         model. The runner removes it after evaluation. None means
         evaluation can use the pretrained or fine-tuned model directly.
-    training_stress : bool or None
-        Whether training and validation data have stress labels. None
-        for zero-shot.
-    test_stress : list[bool]
-        Stress availability in the same order as TrainingUnit.test_sets.
     result_manifest : {'results.json'}
         Serialized MLFFExperimentManifest at the bundle root, including training status
         and training-call duration.
@@ -93,8 +113,6 @@ class MLFFBundleFiles(MSONableModel):
     test_input_files: dict[str, str]
     test_output_files: dict[str, str]
     evaluation_model: str | None = None
-    training_stress: bool | None
-    test_stress: list[bool]
     result_manifest: Literal["results.json"] = "results.json"
 
     @field_validator(
@@ -105,6 +123,27 @@ class MLFFBundleFiles(MSONableModel):
     )
     @classmethod
     def validate_paths(cls, value: dict[str, str]) -> dict[str, str]:
+        """Validate every bundle-relative file path in a role mapping.
+
+        Parameters
+        ----------
+        value : dict[str, str]
+            Mapping from logical file key or dataset name to relative POSIX
+            path within the bundle directory.
+
+        Returns
+        -------
+        dict[str, str]
+            Validated path mapping unchanged.
+
+        Raises
+        ------
+        TypeError
+            If any path value is not a string.
+        ValueError
+            If any path is empty, absolute, drive-qualified, uses backslashes,
+            or contains traversal or unnormalized segments.
+        """
         for path in value.values():
             validate_submit_relative_path(path, label="bundle file")
         return value
@@ -126,6 +165,8 @@ class MLFFBundleFiles(MSONableModel):
 
         Raises
         ------
+        TypeError
+            If ``value`` is not a string or ``None``.
         ValueError
             If the path is absolute or contains invalid path components.
         """
@@ -135,7 +176,7 @@ class MLFFBundleFiles(MSONableModel):
 
     @model_validator(mode="after")
     def separate_temporary_model(self) -> MLFFBundleFiles:
-        """Prevent temporary-model cleanup from deleting a permanent file.
+        """Validate matching test keys, unique output paths, and temporary-model separation.
 
         Returns
         -------
@@ -145,9 +186,22 @@ class MLFFBundleFiles(MSONableModel):
         Raises
         ------
         ValueError
-            If temporary-model or result-manifest paths
-            collide with permanent inputs or outputs.
+            If ``test_input_files`` and ``test_output_files`` do not have
+            identical keys, if output paths collide with each other, or if
+            temporary-model or result-manifest paths collide with permanent
+            inputs or outputs.
         """
+        if set(self.test_input_files) != set(self.test_output_files):
+            raise ValueError(
+                "test_input_files and test_output_files must cover the same "
+                "test dataset keys."
+            )
+        output_paths = [
+            *self.training_output_files.values(),
+            *self.test_output_files.values(),
+        ]
+        if len(set(output_paths)) != len(output_paths):
+            raise ValueError("Bundle output file paths must be unique.")
         permanent_paths = {
             self.pretrained_model,
             *self.training_input_files.values(),
@@ -177,10 +231,21 @@ class MLFFTrainBundle(ManagedIdentityModel):
 
     Parameters
     ----------
-    **data : object
-        Values for the attributes below. New local bundles normally
-        provide training_unit and mlff_spec only; files remains absent
-        until packaging.
+    training_unit : TrainingUnit
+        Split datasets and their recorded checksums. Reuse the same unit
+        to compare different training parameters on exactly the same data.
+    mlff_spec : MLFFSpec
+        Pretrained weights, implementation, training and evaluation settings.
+        Changing these settings produces a new specification and bundle ID.
+    mlff_train_bundle_id : UUID or None, optional
+        Stored ID to verify on loading. Omit it when creating a bundle.
+    schema_version : Literal[1], optional
+        Version of the saved bundle format. Defaults to 1.
+    temper_version : str, optional
+        TEMPER release used for packaging. Defaults to the installed version.
+    files : MLFFBundleFiles or None, optional
+        Relative input and output paths filled in by ``write_submit_folder``.
+        Leave this unset for a new calculation.
 
     Attributes
     ----------
@@ -202,11 +267,17 @@ class MLFFTrainBundle(ManagedIdentityModel):
     files : MLFFBundleFiles or None
         Locations of copied datasets and pretrained weights, plus
         planned training and testing files. Every path is relative to
-        the bundle directory. A newly constructed local bundle has None,
-        and therefore when encountering a None value, the runtime cannot
-        perform fine-tuning or evaluation.
+        the bundle directory. A new local bundle has ``files=None``.
+        Package it before training or evaluating the model.
     unit_type : Literal["finetune", "zeroshot"]
         Read-only mode derived from training_unit.
+
+    Raises
+    ------
+    ValueError
+        If recorded identities disagree with their contents, a packaged
+        dataset lacks checksums, or required training inputs are missing.
+        NEP-89 fine-tuning requires a separate validation set.
     """
 
     model_config = ConfigDict(validate_assignment=True, extra="forbid")
@@ -216,7 +287,7 @@ class MLFFTrainBundle(ManagedIdentityModel):
         "training_unit",
         "mlff_spec",
     )
-    _IDENTITY_SOURCE_NORMALIZERS: ClassVar[dict[str, Any]] = {
+    _IDENTITY_SOURCE_NORMALIZERS: ClassVar[dict[str, Callable[[Any], Any]]] = {
         "training_unit": _nested_identity,
         "mlff_spec": _nested_identity,
     }
@@ -228,17 +299,40 @@ class MLFFTrainBundle(ManagedIdentityModel):
     mlff_spec: MLFFSpec
     mlff_train_bundle_id: UUID | None = None
     schema_version: Literal[1] = 1
-    temper_version: str = __version__
+    temper_version: str = temper.__version__
     files: MLFFBundleFiles | None = None
 
     @property
     def unit_type(self) -> Literal["finetune", "zeroshot"]:
-        """Return the mode implied by the nested TrainingUnit."""
+        """Return the mode implied by the nested TrainingUnit.
+
+        Returns
+        -------
+        Literal["finetune", "zeroshot"]
+            ``"finetune"`` when ``training_unit.train_set`` is present, or
+            ``"zeroshot"`` otherwise.
+        """
         return self.training_unit.unit_type
 
     def _validate_before_identity(self, info: ValidationInfo) -> None:
-        """Reject a fine-tuning dataset paired with a test-only
-        specification."""
+        """Require recorded inputs for execution and settings for fine-tuning.
+
+        Parameters
+        ----------
+        info : ValidationInfo
+            Pydantic validation info (unused).
+
+        Raises
+        ------
+        ValueError
+            If packaged datasets lack checksums, fine-tuning lacks training
+            settings, or NEP-89 fine-tuning lacks a validation set.
+        """
+        if self.files is not None and not self.training_unit.dataset_sha256:
+            raise ValueError(
+                "Packaged bundle has no dataset checksums. Regroup and split "
+                "the original domain data before creating a new bundle."
+            )
         if (
             self.unit_type == "finetune"
             and self.mlff_spec.training_parameters is None
@@ -246,6 +340,16 @@ class MLFFTrainBundle(ManagedIdentityModel):
             raise ValueError(
                 "Fine-tuning TrainingUnit requires non-None MLFF training"
                 " parameters."
+            )
+        if (
+            self.unit_type == "finetune"
+            and self.mlff_spec.mlff_type == "nep89"
+            and self.training_unit.val_set is None
+        ):
+            raise ValueError(
+                "NEP-89 fine-tuning requires a validation dataset. Set "
+                "write_validation to true and leave at least one frame "
+                "for validation when splitting."
             )
 
     def write_submit_folder(
@@ -294,10 +398,10 @@ class MLFFTrainBundle(ManagedIdentityModel):
             If an input cannot be read or the destination cannot be
             written.
         """
-        from temper.mlff.bundle_writers import write_submit_folder
+        from temper.mlff.bundle_writers.base import MLFFBundleWriter
 
-        return write_submit_folder(
-            self, target_dir, bundle_write_root=bundle_write_root
+        return MLFFBundleWriter(self).write_submit_folder(
+            target_dir, bundle_write_root=bundle_write_root
         )
 
 

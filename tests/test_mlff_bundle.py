@@ -22,10 +22,10 @@ from temper.schemas.train_unit import TrainingUnit
 from temper.mlff.spec_builders import NEP89SpecBuilder
 import temper.mlff.bundle_writers.base as writer_base
 from temper.mlff.bundle_writers.base import MLFFBundleWriter
-from temper.mlff.pipeline.training_adapters.base import BaseMLFFAdapter
 from temper.mlff.pipeline.training_adapters.nep89 import _nep_architecture
+from temper.utils.file_paths import normalize_long_path
 
-from conftest import make_frame
+from conftest import make_frame, make_test_unit
 
 FAMILIES = ("dpa4", "dpa4c", "mattersim", "mace", "sevennet", "nep89")
 DEEPMD_TYPE_MAP = (
@@ -136,7 +136,7 @@ def test_zeroshot_writes_fixed_copied_inputs(
     )
     target = tmp_path / f"zero-{family}"
     result = write_prepared(bundle.write_submit_folder(target)[0])
-    assert result == target.absolute()
+    assert result == normalize_long_path(target)
     assert (target / "run.sh").is_file()
     assert not (target / "testing_inputs/test_config.json").exists()
     assert (target / "bundle.json").is_file()
@@ -253,12 +253,79 @@ def test_finetune_writes_native_training_and_automatic_stress(
         assert not (target / "training_inputs/run.sh").exists()
 
 
+def test_new_training_parameters_reuse_the_same_split(
+    tmp_path: Path,
+    finetune_training_unit: TrainingUnit,
+    mlff_spec_factory: Callable[..., MLFFSpec],
+) -> None:
+    """Change one MACE setting without changing the first run or split.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Destination of the first run.
+    finetune_training_unit : TrainingUnit
+        Original split with verified files.
+    mlff_spec_factory : Callable[..., MLFFSpec]
+        Builds a MACE specification with dummy weights.
+    """
+    old = MLFFTrainBundle(
+        training_unit=finetune_training_unit, mlff_spec=mlff_spec_factory("mace"),
+    )
+    folder, packaged = old.write_submit_folder(tmp_path / "first")
+    before = (folder / "bundle.json").read_bytes()
+    spec = packaged.mlff_spec
+    assert spec.training_parameters is not None
+    new_spec = spec.model_copy(update={
+        "training_parameters": {**spec.training_parameters, "batch_size": 8}
+    })
+    new = MLFFTrainBundle(training_unit=packaged.training_unit, mlff_spec=new_spec)
+    assert new.training_unit == packaged.training_unit
+    assert new.files is None
+    assert new.mlff_train_bundle_id != packaged.mlff_train_bundle_id
+    assert spec.training_parameters["batch_size"] == 4
+    assert (folder / "bundle.json").read_bytes() == before
+
+
+def test_nep_requires_validation_before_packaging(
+    finetune_training_unit: TrainingUnit,
+    mlff_spec_factory: Callable[..., MLFFSpec],
+) -> None:
+    """Catch a split without validation before submitting NEP-89.
+
+    Parameters
+    ----------
+    finetune_training_unit : TrainingUnit
+        Source of the training and test files.
+    mlff_spec_factory : Callable[..., MLFFSpec]
+        Creates fine-tuning specifications for both families.
+    """
+    fields = finetune_training_unit.model_dump(
+        exclude={"training_unit_id", "dataset_sha256", "dataset_stress"}
+    )
+    unit = TrainingUnit(**(fields | {"val_set": None, "val_n_atoms": 0, "val_n_frames": 0}))
+    with pytest.raises(ValueError, match="write_validation"):
+        MLFFTrainBundle(training_unit=unit, mlff_spec=mlff_spec_factory("nep89"))
+    MLFFTrainBundle(training_unit=unit, mlff_spec=mlff_spec_factory("mace"))
+
+
 def test_no_stress_is_omitted_from_training_and_each_test(
     tmp_path: Path,
-    finetune_training_unit,
-    mlff_spec_factory,
+    mlff_dataset_root: Path,
+    mlff_spec_factory: Callable[..., MLFFSpec],
 ) -> None:
-    domain = finetune_training_unit.root_path / finetune_training_unit.domain
+    """Omit stress predictions and training losses when labels lack stress.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory for packaging the calculation.
+    mlff_dataset_root : Path
+        Demo files used to create the training unit.
+    mlff_spec_factory : Callable[..., MLFFSpec]
+        Builder using a local example model.
+    """
+    domain = mlff_dataset_root / "demo_domain"
     for filename in (
         "train.extxyz",
         "validation.extxyz",
@@ -272,7 +339,7 @@ def test_no_stress_is_omitted_from_training_and_each_test(
 
     target = write_prepared(
         MLFFTrainBundle(
-            training_unit=finetune_training_unit.copy_with_refreshed_dataset_hashes(),
+            training_unit=make_test_unit(mlff_dataset_root, finetune=True),
             mlff_spec=mlff_spec_factory("mace"),
         ).write_submit_folder(tmp_path / "no-stress")[0]
     )
@@ -290,8 +357,17 @@ def test_no_stress_is_omitted_from_training_and_each_test(
 
 def test_deepmd_embeds_matching_json_and_full_element_type_map(
     tmp_path: Path,
-    finetune_training_unit,
+    mlff_dataset_root: Path,
 ) -> None:
+    """Preserve the full element order in the copied DeepMD configuration.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory for packaging the calculation.
+    mlff_dataset_root : Path
+        Demo files used to create the training unit.
+    """
     model = tmp_path / "dpa4.pt"
     model.write_bytes(b"checkpoint")
     model.with_suffix(".json").write_text(
@@ -301,7 +377,7 @@ def test_deepmd_embeds_matching_json_and_full_element_type_map(
             }
         )
     )
-    domain = finetune_training_unit.root_path / finetune_training_unit.domain
+    domain = mlff_dataset_root / "demo_domain"
     write(
         domain / "validation.extxyz",
         make_frame("He", -1.0, "validation"),
@@ -317,7 +393,7 @@ def test_deepmd_embeds_matching_json_and_full_element_type_map(
 
     target = write_prepared(
         MLFFTrainBundle(
-            training_unit=finetune_training_unit.copy_with_refreshed_dataset_hashes(),
+            training_unit=make_test_unit(mlff_dataset_root, finetune=True),
             mlff_spec=spec,
         ).write_submit_folder(tmp_path / "deepmd-template")[0]
     )
@@ -358,10 +434,21 @@ def test_deepmd_embeds_matching_json_and_full_element_type_map(
 
 def test_nep_without_stress_disables_virial_losses(
     tmp_path: Path,
-    finetune_training_unit,
-    mlff_spec_factory,
+    mlff_dataset_root: Path,
+    mlff_spec_factory: Callable[..., MLFFSpec],
 ) -> None:
-    domain = finetune_training_unit.root_path / finetune_training_unit.domain
+    """Disable NEP virial losses for training files without stress.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory for packaging the calculation.
+    mlff_dataset_root : Path
+        Demo files used to create the training unit.
+    mlff_spec_factory : Callable[..., MLFFSpec]
+        Builder using a local example model.
+    """
+    domain = mlff_dataset_root / "demo_domain"
     for filename in ("train.extxyz", "validation.extxyz"):
         frame = make_frame("H", -1.0, filename, stress=False)
         frame.set_cell([10, 10, 10])
@@ -370,7 +457,7 @@ def test_nep_without_stress_disables_virial_losses(
 
     target = write_prepared(
         MLFFTrainBundle(
-            training_unit=finetune_training_unit.copy_with_refreshed_dataset_hashes(),
+            training_unit=make_test_unit(mlff_dataset_root, finetune=True),
             mlff_spec=mlff_spec_factory("nep89"),
         ).write_submit_folder(tmp_path / "nep-no-stress")[0]
     )
@@ -495,15 +582,16 @@ def test_nep_rejects_training_elements_absent_from_checkpoint(
 
 
 def test_mixed_stress_within_dataset_is_rejected(
-    tmp_path: Path,
-    zeroshot_training_unit,
-    mlff_spec_factory,
+    mlff_dataset_root: Path,
 ) -> None:
-    source = (
-        zeroshot_training_unit.root_path
-        / zeroshot_training_unit.domain
-        / zeroshot_training_unit.test_sets[0]
-    )
+    """Reject mixed stress availability at the first construction.
+
+    Parameters
+    ----------
+    mlff_dataset_root : Path
+        Root containing the test file to populate with mixed labels.
+    """
+    source = mlff_dataset_root / "demo_domain" / "test_own.extxyz"
     write(
         source,
         [
@@ -512,37 +600,27 @@ def test_mixed_stress_within_dataset_is_rejected(
         ],
         format="extxyz",
     )
-    target = tmp_path / "mixed"
-    bundle = MLFFTrainBundle(
-        training_unit=zeroshot_training_unit.copy_with_refreshed_dataset_hashes(),
-        mlff_spec=mlff_spec_factory("mace", with_training=False),
-    )
     with pytest.raises(ValueError, match="mixes frames"):
-        write_prepared(bundle.write_submit_folder(target)[0])
-    assert not target.exists()
+        make_test_unit(mlff_dataset_root, finetune=False)
 
 
 def test_train_validation_stress_disagreement_is_rejected(
-    tmp_path: Path,
-    finetune_training_unit,
-    mlff_spec_factory,
+    mlff_dataset_root: Path,
 ) -> None:
-    validation = (
-        finetune_training_unit.root_path
-        / finetune_training_unit.domain
-        / finetune_training_unit.val_set
-    )
+    """Require compatible labels before constructing a training bundle.
+
+    Parameters
+    ----------
+    mlff_dataset_root : Path
+        Temporary split containing a training file with stress labels.
+    """
+    validation = mlff_dataset_root / "demo_domain" / "validation.extxyz"
     frame = make_frame("H", -1, "validation", stress=False)
     frame.set_cell([10, 10, 10])
     frame.set_pbc(True)
     write(validation, frame, format="extxyz")
     with pytest.raises(ValueError, match="disagree"):
-        write_prepared(
-            MLFFTrainBundle(
-                training_unit=finetune_training_unit.copy_with_refreshed_dataset_hashes(),
-                mlff_spec=mlff_spec_factory("mace"),
-            ).write_submit_folder(tmp_path / "mismatch")[0]
-        )
+        make_test_unit(mlff_dataset_root, finetune=True)
 
 
 def test_artifact_hash_is_checked_again_before_copy(

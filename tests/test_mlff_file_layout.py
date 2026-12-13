@@ -89,7 +89,7 @@ def test_saved_layout_packages_without_builders_or_adapters(
         {
             key: "training_outputs/" + name
             for key, name in layout.training_output_filenames.items()
-        }
+        } | {"training_predictions": "training_outputs/predictions/train.npz"}
         if finetune
         else {}
     )
