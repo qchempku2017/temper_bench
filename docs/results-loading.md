@@ -3,17 +3,17 @@
 [Project overview](../README.md) · [MLFF bundles](mlff-bundles.md) · [Remote jobs](remote-jobs.md)
 
 TEMPER retains predictions and experiment settings and reads reference labels
-from the user's original split datasets. It provides result recording and loading; metric calculation,
-experiment comparison and learning curves are not implemented. Reading results requires the base TEMPER
+from the user's original split datasets. It provides result recording and loading. See [Computing metrics](metrics.md) for local analysis. Reading results requires the base TEMPER
 dependencies, including NumPy and ASE. It does not require CUDA, an MLFF
 package, QUESTS, or a connection to the execution machine.
 
 ## What is retained
 
-**Keep the original split datasets unchanged for as long as you need to analyze
-results. This is the user's responsibility.** TEMPER does not create a reference
-archive or another permanent copy of these datasets. Missing or modified files
-cause scientific result loading to fail.
+**Keep the original training, validation and test files unchanged at their
+recorded paths.** Loading results verifies every file listed in the training
+unit, even a validation file with no predictions of its own. A missing or
+changed file stops the load. TEMPER keeps no permanent reference copy.
+For corrected data, [repeat the domain's experiments](data-splitting.md#keeping-a-split-for-later-use).
 
 Packaging copies test files into `testing_inputs/`, preserving their original
 filenames and any relative subdirectories. The remote runner reads these temporary
@@ -29,27 +29,27 @@ The loader checks the file's recorded SHA-256 before reading its labels.
 
 Each calculation writes one root `results.json` containing a serialized
 `MLFFExperimentManifest`, a Pydantic model derived from `MSONableModel`.
-The runner creates it before preparation, saves completed training time before
-evaluation, and updates it after each finished test. It marks a caught failure
+The runner checks the copied inputs before writing this record and saves
+the training time when training finishes. Evaluation checks all the copied
+datasets before replacing earlier measurements. It then updates the record
+after each finished test. It marks a caught failure
 as `failed` while keeping earlier completed tests. An abrupt termination can
 leave a `running` record; this does not establish that the process is still
 running. Prediction values remain in separate NPZ files.
 
-`temper.mlff.pipeline.runner.make_test_manifests(bundle, ...)` supplies the pending test entries.
+`temper.mlff.pipeline.runner.make_evaluation_manifests(bundle)` supplies the pending test entries.
 Each entry already contains `execution_input_path` and the reference checksum, requested
 properties, units and planned prediction path. Its prediction checksum and
-duration are initially `None`. `run_test(manifest, bundle_root=...)` reads these
+duration are initially `None`. `run_evaluation(manifest, bundle_root=...)` reads these
 instructions directly, using the referenced bundle for shared calculator and
-model settings. No intermediate `test_config.json` is generated or read.
+model settings.
 
-Successful experiment, training and test states all use `completed`. A loaded
-`MLFFExperimentResult` uses the same execution and training status types as its
-manifest.
+Successful experiment, training and test states all use `completed`. `MLFFExperimentResult.manifest` gives access to the recorded states, training
+duration and package versions.
 
-New runs do not create separate dataset-metadata JSON, training-timing JSON
-or test-summary JSON files. The manifest stores training state and duration,
-a path and checksum for the experiment settings, and `test_manifests`: one
-`MLFFTestManifest` per named dataset. Each test entry records its state, original
+The manifest stores training state and duration,
+a path and checksum for the experiment settings, and `evaluation_manifests`: one
+`MLFFEvaluationManifest` per named dataset. Each test entry records its state, original
 name, temporary input and prediction locations, checksums, requested properties,
 units and evaluation duration. Package versions are recorded once in the
 experiment manifest. Calculator and model settings remain in the referenced
@@ -82,10 +82,15 @@ Every result entry keeps:
   path within its original domain; and
 - `source_domain`: the original domain.
 
+Each entry also records its `dataset_role` and `source_group_name`. A fine-tuning
+manifest evaluates every held-out file first, then the complete training file with
+the same final model. Training predictions use `training_outputs/predictions/` and retain
+the original relative training filename with an `.npz` extension.
+
 Keep the corresponding `SplitGroup` records yourself when you need group
 definitions or original frame references. Results do not copy that information
 or reconstruct missing split groups. The caller is responsible for retaining
-those records and relating them to the preserved test filenames.
+those records when mapping exported frame indices back to raw files.
 
 Named entries remain separate even if two source files have identical bytes.
 `dataset_id` equals the original filename, such as `test_own.extxyz`. Use that
@@ -108,7 +113,7 @@ the execution attempt and does not change the bundle identity.
 
 ## Inspect metadata and load results
 
-`MLFFExperimentManifest`, `MLFFTestManifest`, `MLFFExperimentResult` and `MLFFTestResult`
+`MLFFExperimentManifest`, `MLFFEvaluationManifest`, `MLFFExperimentResult` and `MLFFEvaluationResult`
 are defined together in `temper.schemas.mlff_experiment_result`. They are also
 available directly from `temper.schemas`.
 
@@ -119,12 +124,12 @@ from temper.schemas import MLFFExperimentManifest
 path = Path("bundles/mace/domain/bundle__.../attempt_.../results.json")
 manifest = MLFFExperimentManifest.from_json_file(path)
 print(manifest.training_status, manifest.training_wall_time_seconds)
-for test_manifest in manifest.test_manifests:
+for test_manifest in manifest.evaluation_manifests:
     print(test_manifest.dataset_id, test_manifest.source_filename)
 
 experiment = manifest.load_results(base_dir=path.parent)  # Load completed tests.
-print(experiment.training_wall_time_seconds)
-for result in experiment.test_results:
+print(experiment.manifest.training_wall_time_seconds)
+for result in experiment.evaluation_results:
     print(result.manifest.source_filename)
     print(result.predictions["energies"], result.references["energies"])
 
@@ -158,9 +163,9 @@ none of the JSON reading or writing methods remembers the file location.
 settings, training measurements and all completed tests in manifest order.
 Pending and failed tests retain their status in the manifest and have no loaded
 result. Each completed test is
-an `MLFFTestResult` containing ASE structures and aligned numerical arrays.
-Its `manifest` holds the corresponding `MLFFTestManifest`, including units and
-evaluation duration. Shared versions are available as `experiment.package_versions`. The
+an `MLFFEvaluationResult` containing ASE structures and aligned numerical arrays.
+Its `manifest` holds the corresponding `MLFFEvaluationManifest`, including units and
+evaluation duration. Shared versions are available as `experiment.manifest.package_versions`. The
 runner and collection code use manifests, but do not construct loaded experiment
 objects; composition happens locally after retrieval.
 
@@ -193,6 +198,50 @@ Unchanged file hashes
 establish that saved bytes have not changed. They do not by themselves
 establish correct physical labels or predictions.
 
+### Selecting the latest successful attempt for a bundle
+
+When a bundle directory contains multiple `attempt_NNN` subdirectories (from
+managed retries or standalone runs), use the helpers exported from
+`temper.results_loading` (defined in `temper.results_loading.attempts`):
+
+`load_latest_successful_attempt(bundle_directory)` visits `attempt_*`
+directories in descending numerical order. It returns
+`(attempt_dir, manifest_sha256, experiment)` for the newest successful
+attempt or `None` when none succeeded. The second value is the checksum
+of `results.json`. The third is the loaded `MLFFExperimentResult`.
+
+Managed attempts with `job.json` must have `computation_status == "completed"`
+and `collection_status == "verified"` with matching manifest checksum and
+directory layout. Standalone attempts need a completed `results.json`.
+
+Use `load_latest_successful_result(bundle_directory)` if you only need the
+experiment. For control over the checks for NaN and infinity, load an
+individual manifest and call `manifest.load_results(base_dir=attempt_dir,
+require_finite=False)`.
+
+### Force errors on held-out data
+
+To calculate one extra metric, point `bundle_directory` at the folder
+containing the numbered attempts. This works even if the saved list of
+metrics did not include `force_errors`. It leaves the saved experiment
+unchanged.
+
+~~~python
+from temper.result_analysis import make_metric
+from temper.results_loading import load_latest_successful_attempt
+from temper.schemas.metrics import DatasetErrors
+
+selected = load_latest_successful_attempt(bundle_directory)
+if selected is not None:
+    attempt_dir, manifest_sha256, experiment = selected
+    for row in make_metric("force_errors").compute(experiment):
+        if isinstance(row, DatasetErrors) and row.dataset_role == "test":
+            print(row.source_filename, row.pooled.values["rmse"], row.unit)
+~~~
+
+Each line reports the root mean square error over all force components
+in one test file. See [how the average is computed](metrics.md#selecting-metrics-at-split-export).
+
 ### Metadata helper functions
 
 For metadata access,
@@ -214,8 +263,7 @@ bundle is also needed, pass that manifest and `path.parent` to
 
 ## Format and failure cases
 
-The result manifest, bundle and job
-record all use schema version 1. Only this format is supported. Unknown
+The result manifest uses schema version 1. The bundle and job record use version 1. Only this format is supported. Unknown
 versions and removed fields are rejected; there is no automatic migration.
 
 Missing original labels cannot be reconstructed from predictions. Changed

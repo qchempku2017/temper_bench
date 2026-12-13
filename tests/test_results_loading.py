@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -23,6 +24,7 @@ from temper.schemas.mlff_experiment_result import (
 )
 from temper.mlff.pipeline.runner import create_result_manifest
 from temper.results_loading.manifest_io import load_bundle_from_manifest
+from temper.result_analysis.compute import compute_metrics
 from monty.serialization import dumpfn, loadfn
 from monty.json import MontyDecoder
 from pydantic import ValidationError
@@ -30,6 +32,7 @@ from temper.schemas.base import MSONableModel
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.schemas.train_unit import TrainingUnit
 from temper.utils.file_hashing import file_sha256
+from conftest import make_test_unit
 
 
 def _load_test(path: Path, dataset_id: str, *, require_finite: bool = True) -> MLFFEvaluationResult:
@@ -40,7 +43,7 @@ def _outputs(root: Path, bundle: MLFFTrainBundle) -> None:
     assert bundle.files is not None
     path = root / "results.json"
     report = MLFFExperimentManifest.from_json_file(path) if path.exists() else create_result_manifest(bundle, root)
-    for index, entry in enumerate(report.evaluation_manifests):
+    for entry in report.evaluation_manifests:
         frames = read(root / entry.execution_input_path, index=":")
         counts = np.array([len(a) for a in frames])
         arrays = {
@@ -49,7 +52,7 @@ def _outputs(root: Path, bundle: MLFFTrainBundle) -> None:
             "atom_offsets": np.concatenate(([0], np.cumsum(counts))),
             "frame_indices": np.arange(len(frames)),
         }
-        if bundle.files.test_stress[index]:
+        if "stress" in entry.requested_properties:
             arrays["stresses"] = np.array([a.get_stress(voigt=False) for a in frames]) + 0.5
         output = root / entry.prediction_path
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -119,11 +122,12 @@ def test_original_filenames_and_root_survive_packaging(
     """
     unit = finetune_training_unit.model_copy(deep=True)
     filenames = ("own group/test.extxyz", "cross group/test.extxyz")
-    for old_name, filename in zip(unit.test_sets, filenames, strict=True):
+    renamed = dict(zip(unit.test_sets, filenames, strict=True))
+    for old_name, filename in renamed.items():
         destination = unit.root_path / unit.domain / filename
         destination.parent.mkdir()
         unit.resolve_local_dataset_path(old_name).rename(destination)
-    unit = unit.model_copy(update={"test_sets": filenames, "dataset_sha256": {}})
+    unit = make_test_unit(unit.root_path, finetune=True, test_sets=filenames)
     original_root = unit.root_path.resolve()
     monkeypatch.chdir(tmp_path)
     unit.root_path = original_root.relative_to(tmp_path)
@@ -148,8 +152,8 @@ def test_original_filenames_and_root_survive_packaging(
     monkeypatch.chdir(root)
     manifest = MLFFExperimentManifest.from_json_file(root / "results.json")
     result = manifest.load_results(base_dir=root)
-    assert tuple(test.manifest.dataset_id for test in result.evaluation_results) == filenames
-    assert [len(test.frames) for test in result.evaluation_results] == [2, 1]
+    assert tuple(test.manifest.dataset_id for test in result.evaluation_results) == (*filenames, unit.train_set)
+    assert [len(test.frames) for test in result.evaluation_results] == [2, 1, 1]
 
 
 def test_cleanup_relocation_preserves_named_data(saved_result: Path) -> None:
@@ -257,7 +261,7 @@ def test_shared_bytes_keep_distinct_dataset_names(saved_result: Path) -> None:
     unit = bundle.training_unit
     own, cross = (unit.resolve_local_dataset_path(name) for name in unit.test_sets)
     shutil.copyfile(own, cross)
-    unit = unit.copy_with_refreshed_dataset_hashes()
+    unit = make_test_unit(unit.root_path, finetune=True)
     replacement = MLFFTrainBundle(training_unit=unit, mlff_spec=bundle.mlff_spec)
     root, packaged = replacement.write_submit_folder(saved_result.parent.parent / "same_bytes")
     _outputs(root, packaged)
@@ -402,6 +406,7 @@ def test_training_time_survives_evaluation_failure(
         for entry in manifest.evaluation_manifests:
             entry.status = "completed"
             entry.prediction_sha256 = file_sha256(root / entry.prediction_path)
+            entry.wall_time_seconds = 0.5
 
     monkeypatch.setattr(MACEAdapter, "train", train)
     monkeypatch.setattr(runner, "run_evaluation", evaluate)
@@ -445,7 +450,7 @@ def test_zero_shot_without_stress_or_training_time(
             frame.calc.results.pop("stress")
         write(source, frames, format="extxyz")
     bundle = MLFFTrainBundle(
-        training_unit=zeroshot_training_unit.copy_with_refreshed_dataset_hashes(),
+        training_unit=make_test_unit(zeroshot_training_unit.root_path, finetune=False),
         mlff_spec=mlff_spec_factory("mace", with_training=False),
     )
     root, packaged = bundle.write_submit_folder(tmp_path / "zeroshot")
@@ -459,10 +464,82 @@ def test_zero_shot_without_stress_or_training_time(
     runner.run_pipeline(root / "bundle.json")
     assert not list(root.rglob("training_result.json"))
     _outputs(root, packaged)
-    result = _load_test(root / "results.json", "test_own.extxyz")
-    assert MLFFExperimentManifest.from_json_file(root / "results.json").training_wall_time_seconds is None
+    experiment = MLFFExperimentManifest.from_json_file(root / "results.json").load_results(base_dir=root)
+    assert experiment.manifest.training_wall_time_seconds is None
+    metrics = compute_metrics(experiment)
+    training, = metrics["training_time_per_atom"]
+    assert training.seconds_per_atom is None and training.reason == "not_applicable"
+    for stress in metrics["stress_errors"]:
+        assert stress.frames == ()
+        assert stress.pooled.count == 0 and stress.pooled.reason == "reference labels unavailable"
+    result = experiment.evaluation_results[0]
     assert set(result.predictions) == {"energies", "forces"}
     assert set(result.references) == {"energies", "forces"}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_result_loading_checks_original_validation_file(
+    saved_result: Path, missing: bool,
+) -> None:
+    """Check validation data even though it has no prediction arrays.
+
+    Parameters
+    ----------
+    saved_result : Path
+        Completed experiment with a separate validation set.
+    missing : bool
+        Delete the file or edit one byte without changing its timestamp.
+    """
+    manifest = MLFFExperimentManifest.from_json_file(saved_result)
+    unit = load_bundle_from_manifest(manifest, saved_result.parent).training_unit
+    assert unit.val_set is not None
+    path = unit.resolve_local_dataset_path(unit.val_set)
+    if missing:
+        path.unlink()
+    else:
+        original = path.read_bytes()
+        times = path.stat()
+        path.write_bytes(original.replace(b"0", b"1", 1))
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    with pytest.raises(ValueError, match=path.name):
+        manifest.load_results(base_dir=saved_result.parent)
+
+
+def test_changed_execution_copy_preserves_previous_results(saved_result: Path) -> None:
+    """Verify inputs before replacing a completed experiment's manifest.
+
+    Parameters
+    ----------
+    saved_result : Path
+        Result with its packaged inputs still available.
+    """
+    before = saved_result.read_bytes()
+    root = saved_result.parent
+    bundle = MLFFTrainBundle.from_json_file(root / "bundle.json")
+    assert bundle.files is not None
+    (root / bundle.files.training_input_files["validation"]).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Packaged input changed"):
+        runner.run_pipeline(root / "bundle.json")
+    with pytest.raises(ValueError, match="Packaged input changed"):
+        runner.run_evaluation(
+            MLFFExperimentManifest.from_json_file(saved_result), bundle_root=root
+        )
+    assert saved_result.read_bytes() == before
+
+
+def test_packaged_inputs_require_recorded_checksums(saved_result: Path) -> None:
+    """Never use an execution copy to decide what its checksum should be.
+
+    Parameters
+    ----------
+    saved_result : Path
+        Result whose bundle includes all file locations.
+    """
+    data = json.loads((saved_result.parent / "bundle.json").read_text())
+    unit = data["training_unit"]
+    del unit["dataset_sha256"], unit["training_unit_id"]
+    with pytest.raises(ValueError, match="no dataset checksums"):
+        MLFFTrainBundle.model_validate(data, context={"verify_files": False})
 
 
 def test_missing_references_and_incomplete_results_are_explicit(saved_result: Path) -> None:
@@ -598,10 +675,10 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
     assert all(isinstance(test, MLFFEvaluationResult) for test in loaded.evaluation_results)
     assert all(isinstance(test.manifest, MLFFEvaluationManifest) for test in loaded.evaluation_results)
     assert [test.manifest.dataset_id for test in loaded.evaluation_results] == [
-        "test_own.extxyz", "test_cross.extxyz",
+        "test_own.extxyz", "test_cross.extxyz", "train.extxyz",
     ]
     again = manifest.load_results(base_dir=saved_result.parent)
-    assert len(loaded.evaluation_results) == 2
+    assert len(loaded.evaluation_results) == 3
     loaded.evaluation_results[0].predictions["energies"][0] = 999
     assert again.evaluation_results[0].predictions["energies"][0] != 999
     assert manifest.as_dict() == before
@@ -609,10 +686,10 @@ def test_metadata_loading_is_explicit_and_serialization_excludes_arrays(
     report = json.loads(report_bytes)
     report["attempt_name"] = "changed"
     write_json_atomically(saved_result, report)
-    assert manifest.load_results(base_dir=saved_result.parent).attempt_name == before["attempt_name"]
-    assert MLFFExperimentManifest.from_json_file(saved_result).load_results(base_dir=saved_result.parent).attempt_name == "changed"
+    assert manifest.load_results(base_dir=saved_result.parent).manifest.attempt_name == before["attempt_name"]
+    assert MLFFExperimentManifest.from_json_file(saved_result).load_results(base_dir=saved_result.parent).manifest.attempt_name == "changed"
     saved_result.unlink()
-    assert len(manifest.load_results(base_dir=saved_result.parent).evaluation_results) == 2
+    assert len(manifest.load_results(base_dir=saved_result.parent).evaluation_results) == 3
 
 
 @pytest.mark.parametrize("state,duration", [
@@ -656,7 +733,7 @@ def test_runner_keeps_finished_tests_when_a_later_dataset_fails(
         Replaces CUDA, native training and calculator construction.
     """
     from temper.mlff.pipeline import evaluate_mlff
-    from test_mlff_installed_runtime import FakeCalculator
+    from fake_calculator import FakeCalculator
 
     root = saved_result.parent
     monkeypatch.setattr(runner, "require_cuda", lambda: None)
@@ -685,9 +762,9 @@ def test_runner_keeps_finished_tests_when_a_later_dataset_fails(
             runner.run_pipeline(root / "bundle.json")
     manifest = MLFFExperimentManifest.from_json_file(saved_result)
     experiment = manifest.load_results(base_dir=saved_result.parent)
-    assert experiment.status == "failed"
-    assert experiment.training_status == "completed"
-    assert [entry["status"] for entry in json.loads(saved_result.read_text())["evaluation_manifests"]] == ["completed", "failed"]
+    assert experiment.manifest.status == "failed"
+    assert experiment.manifest.training_status == "completed"
+    assert [entry["status"] for entry in json.loads(saved_result.read_text())["evaluation_manifests"]] == ["completed", "failed", "pending"]
     assert len(experiment.evaluation_results) == 1
     assert manifest.evaluation_manifests[1].wall_time_seconds is None
     assert manifest.evaluation_manifests[1].prediction_sha256 is None
@@ -740,9 +817,11 @@ def test_failed_collection_downloads_partial_manifest_without_rebuilding_results
             _outputs(self.root, self.bundle)
             report = json.loads((self.root / "results.json").read_text())
             report["status"] = "failed"
+            report["evaluation_manifests"][2].update(status="pending", prediction_sha256=None, wall_time_seconds=None)
             second = report["evaluation_manifests"][1]
             second["status"] = "failed"
             second["prediction_sha256"] = None
+            second["wall_time_seconds"] = None
             write_json_atomically(self.root / "results.json", report)
             self.control["remote_files"] = {
                 name: (self.root / name).read_bytes()
@@ -789,12 +868,12 @@ def test_failed_collection_downloads_partial_manifest_without_rebuilding_results
     collected = manager.list_attempts()[0]
     assert collected.collection_status == "verified"
     assert control["cleanups"] == 0
-    manifest = MLFFExperimentManifest.from_json_file(path).load_results(base_dir=path.parent)
-    assert manifest.status == "failed"
-    assert manifest.training_wall_time_seconds == 12.5
-    assert manifest.evaluation_results[0].manifest.source_filename == "test_own.extxyz"
-    assert manifest.evaluation_results[0].predictions is not None
-    assert len(manifest.evaluation_results) == 1
+    experiment = MLFFExperimentManifest.from_json_file(path).load_results(base_dir=path.parent)
+    assert experiment.manifest.status == "failed"
+    assert experiment.manifest.training_wall_time_seconds == 12.5
+    assert experiment.evaluation_results[0].manifest.source_filename == "test_own.extxyz"
+    assert experiment.evaluation_results[0].predictions is not None
+    assert len(experiment.evaluation_results) == 1
     assert path.read_bytes() == control["remote_files"]["results.json"]
     assert collected.downloaded_file_hashes["results.json"] == file_sha256(path)
     manager.synchronize()
@@ -803,3 +882,57 @@ def test_failed_collection_downloads_partial_manifest_without_rebuilding_results
     assert (path.parent / "bundle.json").read_bytes() == control["remote_files"]["bundle.json"]
     assert not (manager.store.root / "reference_datasets").exists()
     assert not list(path.parent.glob("experiment_*.json"))
+
+
+def test_load_results_coerces_reference_forces_to_float64(
+    saved_result: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coerce reference forces to float64 even when ASE returns float32 arrays."""
+    import temper.results_loading.result_loading as result_loading
+
+    original_read = result_loading.read
+
+    def read_float32_forces(path: Path, index: str = ":"):
+        frames = original_read(path, index=index)
+        for atoms in frames:
+            if atoms.calc is not None and "forces" in atoms.calc.results:
+                atoms.calc.results["forces"] = np.asarray(
+                    atoms.calc.results["forces"], dtype=np.float32
+                )
+        return frames
+
+    monkeypatch.setattr(result_loading, "read", read_float32_forces)
+    experiment = MLFFExperimentManifest.from_json_file(
+        saved_result
+    ).load_results(base_dir=saved_result.parent)
+    for evaluation in experiment.evaluation_results:
+        assert evaluation.references["forces"].dtype == np.float64
+        assert evaluation.references["energies"].dtype == np.float64
+
+
+def test_load_latest_successful_attempt_rejects_missing_separator_and_non_ascii_digits(
+    saved_result: Path, tmp_path: Path
+) -> None:
+    """Require '__' in bundle folder names and ignore non-ASCII attempt suffixes."""
+    from temper.results_loading.attempts import load_latest_successful_attempt
+
+    manifest = MLFFExperimentManifest.from_json_file(saved_result)
+    experiment = manifest.load_results(base_dir=saved_result.parent)
+    bundle_id = str(experiment.bundle.mlff_train_bundle_id)
+
+    bad_folder = tmp_path / bundle_id
+    bad_folder.mkdir()
+    with pytest.raises(ValueError, match=r"__<UUID>"):
+        load_latest_successful_attempt(bad_folder)
+
+    good_folder = tmp_path / f"bundle__{bundle_id}"
+    shutil.copytree(saved_result.parent, good_folder / "attempt_001")
+    non_ascii = good_folder / "attempt_²"
+    non_ascii.mkdir()
+    (non_ascii / "results.json").write_text('{"status":"completed"}', encoding="utf-8")
+
+    from temper.utils.file_paths import normalize_long_path
+
+    selected = load_latest_successful_attempt(good_folder)
+    assert selected is not None
+    assert selected[0] == normalize_long_path(good_folder / "attempt_001")
