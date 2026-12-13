@@ -5,19 +5,21 @@ Strategies can group files directly, by regex or naming properties, or
 by NEB position.
 """
 
-from typing import Callable, Dict, Pattern, Optional, List
-import re
-from pathlib import Path
+from __future__ import annotations
+
 from collections import defaultdict
+from collections.abc import Callable
+from pathlib import Path
+import re
 
 # property: (attempt_regex, group_name_format)
-DEFAULT_REGEX_AND_GROUP_NAMES = {
+DEFAULT_REGEX_AND_GROUP_NAMES: dict[str, tuple[str, str]] = {
     "temperature": (
-        r".*_(?:t|T|Temp|temp|temperature|Temperature)_(\d*\.?\d+)[kK]*_.*",
+        r"(?:^|_)(?:t|T|Temp|temp|temperature|Temperature)_(\d*\.?\d+)[kK]?(?=_|$)",
         "temperature_{0}",
     ),
     "pressure": (
-        r".*_(?:p|P|pressure|Pressure)_(\d*\.?\d+)[gG][pP][aA]*_.*",
+        r"(?:^|_)(?:p|P|pressure|Pressure)_(\d*\.?\d+)(?:[gG][pP][aA])?(?=_|$)",
         "pressure_{0}",
     ),
     # One-dimensional composition in binary systems. More component
@@ -26,11 +28,11 @@ DEFAULT_REGEX_AND_GROUP_NAMES = {
     # group_name_format, or use "composition_string"
     # instead.
     "composition_1d_numerical": (
-        r".*_(?:x|c|C|comp|Comp|composition|Composition)_(\d*\.?\d+)_.*",
+        r"(?:^|_)(?:x|c|C|comp|Comp|composition|Composition)_(\d*\.?\d+)(?=_|$)",
         "composition_{0}",
     ),
     "composition_string": (
-        r".*_(?:c|C|comp|Comp|composition|Composition)_([a-zA-Z]+)_.*",
+        r"(?:^|_)(?:c|C|comp|Comp|composition|Composition)_([a-zA-Z]+)(?=_|$)",
         "composition_{0}",
     ),
     "u_specification": (r"(?:^|_)(no_u|u)(?=_|$)", "{0}"),
@@ -38,9 +40,25 @@ DEFAULT_REGEX_AND_GROUP_NAMES = {
 }
 
 
-def group_by_every_file(files: List[str]) -> Dict[str, List[str]]:
-    """Each file is a group of its own."""
-    result = {}
+def group_by_every_file(files: list[str]) -> dict[str, list[str]]:
+    """Assign each file to a group named after its own filename stem.
+
+    Parameters
+    ----------
+    files : list[str]
+        List of filenames.
+
+    Returns
+    -------
+    dict[str, list[str]]
+        Mapping from file stem group names to single-element filename lists.
+
+    Raises
+    ------
+    ValueError
+        If two files share the same filename stem.
+    """
+    result: dict[str, list[str]] = {}
     for file in files:
         key = str(Path(file).stem)
         if key in result:
@@ -52,28 +70,28 @@ def group_by_every_file(files: List[str]) -> Dict[str, List[str]]:
 
 
 def group_as_specified(
-    files: List[str],  # pylint: disable=unused-argument
-    groups: Dict[str, List[str]],
-) -> Dict[str, List[str]]:
+    files: list[str],  # pylint: disable=unused-argument
+    groups: dict[str, list[str]],
+) -> dict[str, list[str]]:
     """Group files as specified in a dictionary.
 
     Parameters
     ----------
-    files : List[str]
+    files : list[str]
         List of filenames.
-    groups : Dict[str, List[str]]
+    groups : dict[str, list[str]]
         Mapping from group names to filenames. The filenames must be a
-        subset of `files`.
+        subset of ``files``.
 
     Returns
     -------
-    Dict[str, List[str]]
+    dict[str, list[str]]
         Mapping from group names to filenames.
 
     Raises
-    -------
+    ------
     ValueError
-        If a file in `groups` is not in `files`.
+        If a file in ``groups`` is not in ``files``.
     """
     # Safety: check whether all file names appearing in groups are also
     # in files.
@@ -85,33 +103,36 @@ def group_as_specified(
                 raise ValueError(
                     f"File {file} in group {group_name} not found in files."
                 )
-    return groups
+    return {
+        group_name: list(group_files)
+        for group_name, group_files in groups.items()
+    }
 
 
 def group_all(
-    files: List[str],
-) -> Dict[str, List[str]]:
+    files: list[str],
+) -> dict[str, list[str]]:
     """Group all files into the same group.
 
     Parameters
     ----------
-    files : List[str]
+    files : list[str]
         List of filenames.
 
     Returns
     -------
-    Dict[str, List[str]]
+    dict[str, list[str]]
         Mapping from group names to filenames.
     """
-    return {"all": files}
+    return {"all": list(files)}
 
 
 def group_by_regex(
-    files: List[str],
-    regex: str | Pattern[str],
-    group_name: Optional[str] = None,
+    files: list[str],
+    regex: str | re.Pattern[str],
+    group_name: str | None = None,
     strict: bool = True,
-) -> Dict[str, List[str]]:
+) -> dict[str, list[str]]:
     """Group filenames according to regex-matched groups and generate
     human-readable group names.
 
@@ -121,7 +142,7 @@ def group_by_regex(
 
     Parameters
     ----------
-    files : List[str]
+    files : list[str]
         List of filenames.
 
         Example:
@@ -130,7 +151,7 @@ def group_by_regex(
                 "lco_x_0.000_t_300_no_u_no_mag.extxyz",
             ]
 
-    regex : str | Pattern[str]
+    regex : str | re.Pattern[str]
         Regular expression with capturing groups.
 
         Example:
@@ -139,7 +160,7 @@ def group_by_regex(
         Captures:
             ("300", "no_u_no_mag")
 
-    group_name : str, default=None
+    group_name : str | None, default=None
         Format string used to generate group names.
 
         Available formats:
@@ -162,7 +183,7 @@ def group_by_regex(
 
     Returns
     -------
-    Dict[str, List[str]]
+    dict[str, list[str]]
         Mapping from group names to filenames.
 
         Example:
@@ -204,10 +225,9 @@ def group_by_regex(
         "lco_x_0.000_t_300_no_u_no_mag.extxyz",
     ]
     """
-
     pattern = re.compile(regex) if isinstance(regex, str) else regex
 
-    groups: defaultdict[str, List[str]] = defaultdict(list)
+    groups: defaultdict[str, list[str]] = defaultdict(list)
     unmatched = []
 
     for filename in files:
@@ -238,33 +258,34 @@ def group_by_regex(
 
 
 def group_by_property(
-    files: List[str],
+    files: list[str],
     grouping_property: str,
     strict: bool = True,
-) -> Dict[str, List[str]]:
+) -> dict[str, list[str]]:
     """Group files by a single property using regex match of filenames.
 
     Parameters
     ----------
-    files : List[str]
+    files : list[str]
         List of filenames.
     grouping_property : str
         Property to group by. Corresponding regexes and group name
-        formats can be found in `DEFAULT_REGEX_AND_GROUP_NAMES`.
+        formats can be found in ``DEFAULT_REGEX_AND_GROUP_NAMES``.
     strict : bool, default=True
         If True, raise an error if any file does not match the regex.
 
     Returns
     -------
-    Dict[str, List[str]]
+    dict[str, list[str]]
         Mapping from group names to filenames.
 
     Raises
     ------
     ValueError
-        If strict=True and some files do not match the regex.
+        If ``grouping_property`` is not supported or if ``strict=True``
+        and some files do not match the regex.
     """
-    if not grouping_property in DEFAULT_REGEX_AND_GROUP_NAMES:
+    if grouping_property not in DEFAULT_REGEX_AND_GROUP_NAMES:
         raise ValueError(
             f"Property {grouping_property} not found in"
             " DEFAULT_REGEX_AND_GROUP_NAMES."
@@ -284,16 +305,16 @@ def group_by_property(
             f"Could not group files by property `{grouping_property}` using"
             f" default regex: {attempt_regex}. Original"
             f" error:\n{exc}\n\nPlease use `group_by_regex` and customize a"
-            " valid regex in the `attempt_regex` argument."
+            " valid regex in the `regex` argument."
         ) from exc
     else:
         return groups
 
 
 def group_by_neb_generalization(
-    files: List[str],
+    files: list[str],
     strict: bool = True,
-) -> Dict[str, List[str]]:
+) -> dict[str, list[str]]:
     """Group NEB files according to their location along reaction
     coordinates.
 
@@ -327,14 +348,15 @@ def group_by_neb_generalization(
 
     Parameters
     ----------
-    files : List[str]
+    files : list[str]
         List of filenames.
 
         Example:
 
             [
                 "110_N2_N-N_fp_00.extxyz", "110_N2_N-N_fp_01.extxyz",
-                "110_N2_N-N_fp_03.extxyz", "110_N2_N-N_fp_05.extxyz",
+                "110_N2_N-N_fp_02.extxyz", "110_N2_N-N_fp_03.extxyz",
+                "110_N2_N-N_fp_04.extxyz", "110_N2_N-N_fp_05.extxyz",
             ]
 
     strict : bool, default=True
@@ -343,7 +365,7 @@ def group_by_neb_generalization(
 
     Returns
     -------
-    Dict[str, List[str]]
+    dict[str, list[str]]
         Mapping from location categories to filenames.
 
         Example:
@@ -351,13 +373,13 @@ def group_by_neb_generalization(
             {
                 "endpoints_and_midpoint": [
                     "110_N2_N-N_fp_00.extxyz",
+                    "110_N2_N-N_fp_02.extxyz",
                     "110_N2_N-N_fp_05.extxyz",
-                    "110_N2_N-N_fp_03.extxyz",
                 ],
 
                 "intermediate": [
                     "110_N2_N-N_fp_01.extxyz",
-                    "110_N2_N-N_fp_02.extxyz",
+                    "110_N2_N-N_fp_03.extxyz",
                     "110_N2_N-N_fp_04.extxyz",
                 ],
             }
@@ -392,7 +414,7 @@ def group_by_neb_generalization(
     )
 
     # First collect files belonging to the same reaction.
-    reactions: defaultdict[str, List[tuple[int, str]]] = defaultdict(list)
+    reactions: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
 
     unmatched = []
 
@@ -414,14 +436,14 @@ def group_by_neb_generalization(
             + "\n".join(unmatched)
         )
 
-    groups: defaultdict[str, List[str]] = defaultdict(list)
+    groups: defaultdict[str, list[str]] = defaultdict(list)
 
     for frames in reactions.values():
 
         indices = sorted(idx for idx, _ in frames)
 
-        min_idx = min(indices)
-        max_idx = max(indices)
+        min_idx = indices[0]
+        max_idx = indices[-1]
 
         midpoint = (min_idx + max_idx) / 2
 
@@ -442,7 +464,7 @@ def group_by_neb_generalization(
 # All the grouping strategy functions should only take in a list of
 # files (and necessary kwargs)
 # and return a dict mapping group names to lists of files.
-GROUPING_STRATEGIES: Dict[str, Callable] = {
+GROUPING_STRATEGIES: dict[str, Callable[..., dict[str, list[str]]]] = {
     "by_every_file": group_by_every_file,
     "as_specified": group_as_specified,
     "all": group_all,

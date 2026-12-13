@@ -29,7 +29,7 @@ Each source frame must be readable by ASE and provide energy and forces. Stress 
 
 ## `info`: source-file inventory
 
-Each entry represents one `extxyz` file and is loaded as an [`InfoEntry`](../src/temper/schemas/info.py:18). The required fields are:
+Each entry represents one `extxyz` file and is loaded as an [`InfoEntry`](../src/temper/schemas/info.py). The required fields are:
 
 - `name` — dataset name;
 - `source` — where the dataset came from;
@@ -37,7 +37,7 @@ Each entry represents one `extxyz` file and is loaded as an [`InfoEntry`](../src
 - `filename` — the `.extxyz` filename; and
 - `system_type` — a non-empty list of type labels.
 
-A typical metadata entry supplies the human-authored fields below. The loader needs `filename` in each metadata entry to establish file ordering. It then constructs the entry from the source file: [`InfoEntry.from_extxyz`](../src/temper/schemas/info.py:125) initially derives `name` from the filename stem, `domain` from the directory name, and `filename` from the file path. Metadata values passed to that helper can override those initially derived values, so keep them consistent with the source tree.
+A typical metadata entry supplies the human-authored fields below. The loader needs `filename` in each metadata entry to establish file ordering. It then constructs the entry from the source file: [`InfoEntry.from_extxyz`](../src/temper/schemas/info.py) initially derives `name` from the filename stem, `domain` from the directory name, and `filename` from the file path. Metadata values passed to that helper can override those initially derived values, so keep them consistent with the source tree.
 
 ```json
 {
@@ -57,9 +57,15 @@ A typical metadata entry supplies the human-authored fields below. The loader ne
 
 The latter six fields are optional; missing optional fields produce warnings. Autodetection also inventories the source file's systems, frames per system, atom counts, formulas, stress availability, and other detected properties. The inventory follows the implementation's dpdata-like grouping: frames with the same atom count and Hill-formula composition belong to the same inferred system. Users normally should not manually supply the autodetected inventory fields.
 
+An entry may additionally provide `required_metric_names`, a list of registered
+analysis names. Omitting it or supplying null requests inference. An empty list
+selects no metrics. Split export stores the intersection for all source files
+on every unit from the domain. See [Computing metrics](metrics.md) for names
+and default selections.
+
 ## `groupings`: how files become split pools
 
-Every item in `groupings` is passed to [`GroupedDomain.from_datadir_with_strategy`](../src/temper/schemas/group.py:97). It must contain `grouping_strategy` and may contain the strategy's keyword arguments, `add_extra_cross_tests`, and `specify_cross_tests`.
+Every item in `groupings` is passed to [`GroupedDomain.from_datadir_with_strategy`](../src/temper/schemas/group.py). It must contain `grouping_strategy` and may contain the strategy's keyword arguments, `add_extra_cross_tests`, and `specify_cross_tests`.
 
 ```json
 {
@@ -88,7 +94,7 @@ See the concrete implementations and strategy arguments in [`src/temper/grouping
 
 ### Implemented cross-test behavior
 
-When [`split_grouped_domain`](../src/temper/splitting/split.py:233) runs:
+When [`split_grouped_domain`](../src/temper/splitting/split.py) runs:
 
 - if `specify_cross_tests` is not `null`, it takes precedence regardless of `add_extra_cross_tests`; the explicit group-to-extra-group mapping is used after removing each source group's self-reference and deduplicating its targets;
 - otherwise, if `add_extra_cross_tests` is `true`, every group is assigned every other group as an extra test group; or

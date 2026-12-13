@@ -182,3 +182,64 @@ def test_group_partition_reuses_metadata_and_applies_configurations(
         "by_property",
         "by_neb_generalization",
     }
+
+
+def test_default_property_regexes_match_edge_tokens_and_optional_pressure_unit() -> (
+    None
+):
+    assert group_by_property(
+        ["t_300K.extxyz", "sample_temp_600.extxyz"], "temperature"
+    ) == {
+        "temperature_300": ["t_300K.extxyz"],
+        "temperature_600": ["sample_temp_600.extxyz"],
+    }
+    assert group_by_property(
+        ["p_10.extxyz", "sample_pressure_2.5GPa.extxyz"], "pressure"
+    ) == {
+        "pressure_10": ["p_10.extxyz"],
+        "pressure_2.5": ["sample_pressure_2.5GPa.extxyz"],
+    }
+    assert group_by_property(
+        ["x_0.25.extxyz", "alloy_comp_0.75.extxyz"],
+        "composition_1d_numerical",
+    ) == {
+        "composition_0.25": ["x_0.25.extxyz"],
+        "composition_0.75": ["alloy_comp_0.75.extxyz"],
+    }
+    assert group_by_property(
+        ["comp_FeO.extxyz", "run_C_NiO.extxyz"], "composition_string"
+    ) == {
+        "composition_FeO": ["comp_FeO.extxyz"],
+        "composition_NiO": ["run_C_NiO.extxyz"],
+    }
+
+
+def test_group_all_and_group_as_specified_return_fresh_copies() -> None:
+    files = ["a.extxyz", "b.extxyz"]
+    grouped_all = group_all(files)
+    grouped_all["all"].append("mutated.extxyz")
+    assert files == ["a.extxyz", "b.extxyz"]
+
+    spec = {"g1": ["a.extxyz"]}
+    grouped_spec = group_as_specified(files, spec)
+    grouped_spec["g1"].append("mutated.extxyz")
+    assert spec == {"g1": ["a.extxyz"]}
+
+
+def test_partition_domain_rejects_unsafe_domain_and_duplicate_strategies(
+    extxyz_domain: Path,
+    metadata_payload: dict,
+) -> None:
+    root = extxyz_domain.parent
+    with pytest.raises(ValueError, match="single path component"):
+        partition_domain_into_groups("../escape", root_path=root)
+
+    metadata_payload["groupings"] = [
+        {"grouping_strategy": "all"},
+        {"grouping_strategy": "all"},
+    ]
+    (extxyz_domain / "metadata.json").write_text(
+        json.dumps(metadata_payload), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="duplicate grouping_strategy"):
+        partition_domain_into_groups("demo_domain", root_path=root)
