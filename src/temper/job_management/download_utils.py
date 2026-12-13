@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+from uuid import UUID
+
+from temper.job_management.schemas.records import JobRecord
 from temper.mlff.pipeline.training_adapters import mlff_adapter_factory
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.utils.file_hashing import file_sha256
+from temper.utils.file_paths import (
+    normalize_long_path,
+    resolve_path_in_bundle,
+)
 
 
 def get_download_files(bundle: MLFFTrainBundle) -> tuple[list[str], list[str]]:
@@ -31,7 +38,8 @@ def get_download_files(bundle: MLFFTrainBundle) -> tuple[list[str], list[str]]:
     Raises
     ------
     ValueError
-        If the bundle has not been packaged.
+        If the bundle has not been packaged, a configured path is unsafe, or
+        a required success file is not included in the selected download list.
     """
     files = bundle.files
     if files is None:
@@ -40,7 +48,10 @@ def get_download_files(bundle: MLFFTrainBundle) -> tuple[list[str], list[str]]:
     required = list(files.test_output_files.values())
     required.extend([files.result_manifest, "bundle.json"])
     if bundle.unit_type == "finetune":
-        required.append(files.training_output_files["trained_model"])
+        required.extend(
+            files.training_output_files[key]
+            for key in ("trained_model", "training_predictions")
+        )
     selected = [
         "results.json",
         "bundle.json",
@@ -64,6 +75,13 @@ def get_download_files(bundle: MLFFTrainBundle) -> tuple[list[str], list[str]]:
     ]
     for name in selected:
         validate_result_path(name)
+    for name in required:
+        validate_result_path(name)
+    if not set(required) <= set(selected):
+        missing = sorted(set(required) - set(selected))
+        raise ValueError(
+            f"Required result files are not selected for download: {missing}"
+        )
     return sorted(set(selected)), required
 
 
@@ -131,7 +149,7 @@ def verify_result_manifest(path: str | Path, *, successful: bool) -> None:
     from temper.results_loading.manifest_io import load_bundle_from_manifest
     from temper.schemas.mlff_experiment_result import MLFFExperimentManifest
 
-    path = Path(path).expanduser().resolve()
+    path = normalize_long_path(path)
     report = MLFFExperimentManifest.from_json_file(path)
     load_bundle_from_manifest(report, path.parent)
     if successful and report.status != "completed":
@@ -141,8 +159,8 @@ def verify_result_manifest(path: str | Path, *, successful: bool) -> None:
         for test in report.evaluation_manifests
         if test.prediction_sha256 is not None
     }
-    expected[report.bundle_path] = report.bundle_sha256
-    verify_results(path.parent, expected, list(expected))
+    if expected:
+        verify_results(path.parent, expected, list(expected))
 
 
 def validate_result_path(name: str) -> None:
@@ -174,6 +192,9 @@ def is_selected_for_download(name: str, filenames: list[str]) -> bool:
     """Return whether a relative filename is selected for download.
 
     Matches exact filenames; wildcard expansion is not performed.
+    Unselected remote files containing colons (for example, timestamped
+    cluster logs) are ignored without error; traversal, absolute paths,
+    backslashes, and any unsafe selected path raise ``ValueError``.
 
     Parameters
     ----------
@@ -190,11 +211,22 @@ def is_selected_for_download(name: str, filenames: list[str]) -> bool:
     Raises
     ------
     ValueError
-        If name is absolute or contains parent traversal or a Windows
-        drive.
+        If name is empty, absolute, contains parent traversal or backslashes,
+        or is selected while failing ``validate_result_path``.
     """
+    path = PurePosixPath(name)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or ".." in path.parts
+        or "\\" in name
+    ):
+        raise ValueError("Unsafe remote result path.")
+    normalized = path.as_posix()
+    if normalized not in filenames:
+        return False
     validate_result_path(name)
-    return PurePosixPath(name).as_posix() in filenames
+    return True
 
 
 def verify_results(
@@ -232,3 +264,48 @@ def verify_results(
     for name, expected in manifest.items():
         if file_sha256(root / name) != expected:
             raise ValueError(f"Downloaded result changed: {name}")
+
+
+def verified_manifest_checksum(attempt: Path, bundle_id: UUID) -> str | None:
+    """Read the checksum recorded when a completed job was collected.
+
+    Parameters
+    ----------
+    attempt : Path
+        Absolute attempt folder in the local model/domain/bundle hierarchy.
+    bundle_id : UUID
+        Identity expected from the enclosing bundle.
+
+    Returns
+    -------
+    str or None
+        Collected results.json digest, or None if the job was abandoned or
+        its computation and collection have not both succeeded.
+
+    Raises
+    ------
+    ValueError
+        If the recorded location or identity differs, or verification lacks a digest.
+    OSError
+        If the job record cannot be read.
+    """
+    job = JobRecord.from_json_file(
+        resolve_path_in_bundle(attempt, "job.json")
+    )
+    if job.abandoned_at or (
+        job.computation_status,
+        job.collection_status,
+    ) != ("completed", "verified"):
+        return None
+    if len(attempt.parents) < 4:
+        raise ValueError("Invalid job record in attempt directory.")
+    if UUID(job.bundle_id) != bundle_id or Path(
+        job.attempt_folder_name
+    ) != attempt.relative_to(attempt.parents[3]):
+        raise ValueError(f"Job identity or location mismatch in {attempt}")
+    digest = job.downloaded_file_hashes.get("results.json")
+    if digest is None:
+        raise ValueError(
+            f"Verified attempt has no recorded results.json checksum: {attempt}"
+        )
+    return digest
