@@ -27,6 +27,7 @@ remote = [
 bohrium = [
     "dpdispatcher[bohrium]==1.0.3",
     "bohrium-sdk==0.15.0",
+    "requests",
 ]
 preprocess = [
     "numba",
@@ -34,7 +35,6 @@ preprocess = [
 ]
 test = [
     "pytest",
-    "PyYAML",
 ]
 gpu = [
     "torch",
@@ -55,6 +55,10 @@ version = {attr = "temper._version.__version__"}
 
 [tool.setuptools.package-data]
 "temper.mlff" = ["default_pretrained_models.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
 
 [tool.black]
 line-length = 79

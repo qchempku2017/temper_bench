@@ -1,3 +1,6 @@
+# Core and [preprocess] dependencies (canonical metadata lives in pyproject.toml;
+# requires Python >= 3.11). For remote submission or tests, install extras such
+# as `pip install -e ".[remote,preprocess,test]"`.
 monty
 ruamel.yaml
 ase
@@ -5,6 +8,6 @@ pydantic >= 2.0.0
 # QUESTS entropy backend (verified API 2026.2.22; CPU path only needs these
 # deps). For the optional GPU route, install a hardware-compatible torch build
 # manually; the project's `gpu` extra installs PyPI's default torch build.
-quests==2026.2.22
-numpy == 2.5.3
+quests == 2026.2.22
+numpy >= 2.0, < 3
 numba
