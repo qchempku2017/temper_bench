@@ -26,6 +26,8 @@ from temper.mlff.spec_builders import (
     SevenNetSpecBuilder,
 )
 from temper.schemas.train_unit import TrainingUnit
+from temper.utils.extxyz import iter_extxyz_metadata
+from temper.utils.defaults import DEFAULT_METRIC_NAMES
 
 NEP_MODEL = b"""nep4_zbl 2 H He
 zbl 1 2
@@ -140,50 +142,92 @@ def mlff_dataset_root(tmp_path: Path) -> Path:
     return root
 
 
-@pytest.fixture
-def finetune_training_unit(mlff_dataset_root: Path) -> TrainingUnit:
-    """One fine-tuning unit with validation and a cross-group test."""
+def make_test_unit(
+    root: Path, *, finetune: bool, test_sets: tuple[str, str] = (
+        "test_own.extxyz", "test_cross.extxyz"
+    ),
+) -> TrainingUnit:
+    """Describe the completed demo files after a test has chosen its labels.
+
+    Parameters
+    ----------
+    root : Path
+        Temporary split root containing the demo_domain directory.
+    finetune : bool
+        Include train.extxyz and validation.extxyz when true.
+    test_sets : tuple[str, str], optional
+        Own-group and cross-group paths relative to demo_domain.
+
+    Returns
+    -------
+    TrainingUnit
+        New unit with counts and hashes from the test files.
+
+    Raises
+    ------
+    ValueError
+        If the files contain inconsistent labels.
+    OSError
+        If a file cannot be read.
+    """
+    domain = root / "demo_domain"
+    train = list(iter_extxyz_metadata(domain / "train.extxyz")) if finetune else []
+    val = list(iter_extxyz_metadata(domain / "validation.extxyz")) if finetune else []
+    tests = [frame for name in test_sets for frame in iter_extxyz_metadata(domain / name)]
     return TrainingUnit(
+        required_metric_names=DEFAULT_METRIC_NAMES,
         domain="demo_domain",
         grouping_strategy="as_specified",
         group_name="hydrogen",
         method="random",
         repeat_id=0,
-        train_n_frames=1,
-        val_n_frames=1,
-        test_n_frames=3,
-        train_n_atoms=2,
-        val_n_atoms=1,
-        test_n_atoms=5,
+        train_n_frames=len(train),
+        val_n_frames=len(val),
+        test_n_frames=len(tests),
+        train_n_atoms=sum(frame.number_of_atoms for frame in train),
+        val_n_atoms=sum(frame.number_of_atoms for frame in val),
+        test_n_atoms=sum(frame.number_of_atoms for frame in tests),
         split_id=UUID("0c112fa7-ec27-5ee2-829d-ef1cb92e8238"),
-        train_set="train.extxyz",
-        val_set="validation.extxyz",
-        test_sets=("test_own.extxyz", "test_cross.extxyz"),
-        root_path=mlff_dataset_root,
+        train_set="train.extxyz" if finetune else None,
+        val_set="validation.extxyz" if finetune else None,
+        test_set_group_names={test_sets[0]: "hydrogen", test_sets[1]: "helium"},
+        test_sets=test_sets,
+        root_path=root,
     )
+
+
+@pytest.fixture
+def finetune_training_unit(mlff_dataset_root: Path) -> TrainingUnit:
+    """Build the fine-tuning example with validation and a cross-group test.
+
+    Parameters
+    ----------
+    mlff_dataset_root : Path
+        Temporary root of the demo split.
+
+    Returns
+    -------
+    TrainingUnit
+        Local unit for training and evaluation.
+    """
+    return make_test_unit(mlff_dataset_root, finetune=True)
 
 
 @pytest.fixture
 def zeroshot_training_unit(mlff_dataset_root: Path) -> TrainingUnit:
-    """The test-only counterpart of ``finetune_training_unit``."""
-    return TrainingUnit(
-        domain="demo_domain",
-        grouping_strategy="as_specified",
-        group_name="hydrogen",
-        method="random",
-        repeat_id=0,
-        train_n_frames=0,
-        val_n_frames=0,
-        test_n_frames=3,
-        train_n_atoms=0,
-        val_n_atoms=0,
-        test_n_atoms=5,
-        split_id=UUID("0c112fa7-ec27-5ee2-829d-ef1cb92e8238"),
-        train_set=None,
-        val_set=None,
-        test_sets=("test_own.extxyz", "test_cross.extxyz"),
-        root_path=mlff_dataset_root,
-    )
+    """Build the zero-shot example for the same two test files.
+
+    Parameters
+    ----------
+    mlff_dataset_root : Path
+        Temporary root of the demo split.
+
+    Returns
+    -------
+    TrainingUnit
+        Test-only unit without training or validation files.
+    """
+    return make_test_unit(mlff_dataset_root, finetune=False)
 
 
 @pytest.fixture

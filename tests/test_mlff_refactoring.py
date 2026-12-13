@@ -2,7 +2,6 @@
 results."""
 
 from copy import deepcopy
-import importlib
 import inspect
 import json
 import sys
@@ -15,7 +14,6 @@ from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.mlff.spec_builders import mlff_spec_builder_factory
 from temper.mlff.bundle_writers import write_submit_folder
 from temper.mlff.pipeline.training_adapters import mlff_adapter_factory
-from temper.mlff.bundle_writers.base import MLFFBundleWriter
 from temper.mlff.pipeline.training_adapters.base import BaseMLFFAdapter
 from temper.mlff.spec_builders.base import BaseSpecBuilder
 
@@ -224,36 +222,20 @@ def test_writers_preserve_bundle_overrides(
         assert all(config[key] == value for key, value in overrides.items())
 
 
-def test_stress_inspection_is_shared_and_invalidated(
-    tmp_path,
-    finetune_training_unit,
-    mlff_spec_factory,
-    monkeypatch,
-):
-    module = importlib.import_module("temper.schemas.train_unit")
-    original = module.iter_extxyz_metadata
-    reads = []
-
-    def counted(path, **kwargs):
-        reads.append(path)
-        return original(path, **kwargs)
-
-    monkeypatch.setattr(module, "iter_extxyz_metadata", counted)
+def test_stress_lookup_uses_persisted_labels(finetune_training_unit, monkeypatch):
+    """Look up portable label metadata without reading the original files."""
     unit = finetune_training_unit
-    for family in ("mace", "mattersim"):
-        write_prepared(
-            MLFFTrainBundle(
-                training_unit=unit, mlff_spec=mlff_spec_factory(family)
-            ).write_submit_folder(tmp_path / family)[0]
-        )
-    assert len(reads) == 4
-    assert unit.training_has_stress is True
-    assert unit.test_has_stress == [True, True]
-    assert "dataset_stress" not in unit.model_dump()
-    unit.test_sets = tuple(reversed(unit.test_sets))
-    assert "dataset_stress" not in unit.__dict__
-    assert unit.test_has_stress == [True, True]
-    assert len(reads) == 8
+    payload = unit.model_dump()
+
+    def unexpected_read(path):
+        raise AssertionError(f"Unexpected read of {path}")
+
+    monkeypatch.setattr("temper.schemas.train_unit.iter_extxyz_metadata", unexpected_read)
+    loaded = type(unit).model_validate(payload, context={"verify_files": False})
+    for name in (*loaded.test_sets, loaded.train_set, loaded.val_set):
+        assert loaded.has_stress(name) is True
+    with pytest.raises(KeyError):
+        loaded.has_stress("unknown.extxyz")
 
 
 def test_written_bundle_uses_installed_runtime_and_result_schema(

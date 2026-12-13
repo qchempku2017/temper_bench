@@ -806,6 +806,7 @@ def write_all_sets_in_split_group_to_extxyz(
             output_dir=output_path / split_group.domain,
         ).name
     )
+    test_groups = {test_files[0]: split_group.group_name}
     # Write extra tests. Since extra test files are already written, we
     # only need to
     # write the paths to them into TrainingUnit objects.
@@ -830,6 +831,7 @@ def write_all_sets_in_split_group_to_extxyz(
                     structure_count=len(other_group.test_set),
                     repeat_id=other_group.repeat_id,
                 )
+                test_groups[filename] = other_group.group_name
                 filepath = (
                     output_path / other_group.domain / filename
                 ).resolve()
@@ -870,6 +872,8 @@ def write_all_sets_in_split_group_to_extxyz(
                 train_set=train_files[i],
                 val_set=val_files[i],
                 test_sets=shared_test_sets,
+                test_set_group_names=test_groups,
+                required_metric_names=split_group.required_metric_names,
                 root_path=output_path,
                 domain=split_group.domain,
                 group_name=split_group.group_name,
@@ -895,6 +899,8 @@ def write_all_sets_in_split_group_to_extxyz(
                     train_set=None,
                     val_set=None,
                     test_sets=shared_test_sets,
+                    test_set_group_names=test_groups,
+                    required_metric_names=split_group.required_metric_names,
                     root_path=output_path,
                     domain=split_group.domain,
                     group_name=split_group.group_name,

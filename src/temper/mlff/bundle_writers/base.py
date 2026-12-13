@@ -189,8 +189,8 @@ class MLFFBundleWriter:
             test_input_files=testing_inputs,
             test_output_files=testing_outputs,
             evaluation_model=evaluation_model,
-            training_stress=unit.training_has_stress,
-            test_stress=unit.test_has_stress,
+            training_stress=unit.has_stress(unit.train_set) if unit.train_set else None,
+            test_stress=[unit.has_stress(name) for name in unit.test_sets],
         )
         packaged = self.bundle.model_copy(deep=True)
         # Local analysis uses the original split root, regardless of where

@@ -28,7 +28,7 @@ from temper.mlff.pipeline.runner import create_result_manifest
 from copy import deepcopy
 from temper.job_management.resources import RemoteResource
 from temper.schemas.train_unit import TrainingUnit
-from temper.utils.file_hashing import copy_verified, file_sha256
+from temper.utils.file_hashing import cache_dataset_hashes, copy_verified, file_sha256
 
 
 @pytest.fixture
@@ -301,6 +301,13 @@ def test_rejected_bulk_retry_dry_run_and_latest_resource_filter(
 def test_hash_load_detects_same_size_same_timestamp_edit(
     source_bundle: MLFFTrainBundle,
 ) -> None:
+    """Detect edits that preserve both size and modification time.
+
+    Parameters
+    ----------
+    source_bundle : MLFFTrainBundle
+        Experiment whose training file will be edited.
+    """
     unit = source_bundle.training_unit
     data = unit.model_dump_json()
     path = unit.resolve_local_dataset_path(unit.train_set)
@@ -314,13 +321,23 @@ def test_hash_load_detects_same_size_same_timestamp_edit(
         data, context={"verify_files": False}
     )
     assert historical.training_unit_id == unit.training_unit_id
-    rebuilt = historical.copy_with_refreshed_dataset_hashes()
-    assert rebuilt.training_unit_id != unit.training_unit_id
+    assert historical.dataset_sha256 == unit.dataset_sha256
+    with pytest.raises(ValueError, match="bytes changed"):
+        historical.model_copy(update={"repeat_id": 1})
 
 
 def test_hash_cache_shared_only_within_creation(
     source_bundle: MLFFTrainBundle, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Reuse input checks during one operation and discard them afterward.
+
+    Parameters
+    ----------
+    source_bundle : MLFFTrainBundle
+        Experiment referencing shared split files.
+    monkeypatch : pytest.MonkeyPatch
+        Counts reads without altering the checksums.
+    """
     import temper.schemas.train_unit as module
 
     calls = []
@@ -329,9 +346,9 @@ def test_hash_cache_shared_only_within_creation(
         "file_sha256",
         lambda path: calls.append(path) or file_sha256(path),
     )
-    cache = {}
-    source_bundle.training_unit.copy_with_refreshed_dataset_hashes(cache)
-    source_bundle.training_unit.copy_with_refreshed_dataset_hashes(cache)
+    with cache_dataset_hashes():
+        source_bundle.training_unit.model_copy()
+        source_bundle.training_unit.model_copy()
     assert len(calls) == len(source_bundle.training_unit.dataset_sha256)
     TrainingUnit.model_validate_json(
         source_bundle.training_unit.model_dump_json()

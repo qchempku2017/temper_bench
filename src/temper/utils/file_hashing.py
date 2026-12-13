@@ -9,45 +9,49 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Iterator
 
-_verification_cache: ContextVar[dict[Path, str] | None] = ContextVar(
-    "dataset_hashes", default=None
+_VERIFICATION_CACHE: ContextVar[dict[Path, tuple[str, bool]] | None] = ContextVar(
+    "dataset_checks", default=None
 )
 
 
-@contextmanager
-def cache_dataset_hashes() -> Iterator[dict[Path, str]]:
-    """Cache dataset hashes during one decorated call or ``with`` block.
+def get_verification_cache() -> dict[Path, tuple[str, bool]] | None:
+    """Return the dataset checks shared by the current operation.
 
-    Code within the decorated call or block shares an in-memory dictionary
-    of file hashes, keyed by resolved file paths. Nested calls share the
-    cache until the outermost call or block exits, even on error.
+    Returns
+    -------
+    dict[Path, tuple[str, bool]] or None
+        Each resolved path maps to its SHA-256 digest and whether every
+        frame has stress labels. Outside `cache_dataset_hashes`, return None.
+    """
+    return _VERIFICATION_CACHE.get()
+
+
+@contextmanager
+def cache_dataset_hashes() -> Iterator[dict[Path, tuple[str, bool]]]:
+    """Share checksums and stress availability while split files are unchanged.
+
+    Several training sizes can refer to the same test file. Reading its
+    stress labels requires walking through all the atom rows, even when
+    its checksum is already known. Keep both results for the duration of
+    one command. Copying still checks the bytes as they are written.
 
     Yields
     ------
-    dict[Path, str]
-        Per-operation digest cache. Nested operations share it; leaving
-        the outer operation discards it. File copies still hash the
-        bytes written, and a later independent JSON load reads every
-        referenced file again.
-
-    Notes
-    -----
-    Training-unit validation stores calculated SHA-256 hashes in this
-    in-memory dictionary, keyed by resolved file paths. Repeated validation
-    reuses those hashes to avoid reading the same dataset again. Nested calls
-    share the cache until the outermost call or block exits, even on error.
-    Use as ``@cache_dataset_hashes()`` or ``with cache_dataset_hashes():``.
+    dict[Path, tuple[str, bool]]
+        Resolved paths mapped to SHA-256 digests and stress availability.
+        Nested calls share the dictionary. The outermost call discards it
+        on exit, including when an exception interrupts the operation.
     """
-    current = _verification_cache.get()
+    current = _VERIFICATION_CACHE.get()
     if current is not None:
         yield current
         return
-    cache: dict[Path, str] = {}
-    token = _verification_cache.set(cache)
+    cache: dict[Path, tuple[str, bool]] = {}
+    token = _VERIFICATION_CACHE.set(cache)
     try:
         yield cache
     finally:
-        _verification_cache.reset(token)
+        _VERIFICATION_CACHE.reset(token)
 
 
 def file_sha256(path: str | Path) -> str:
@@ -87,6 +91,8 @@ def copy_verified(source: Path, destination: Path, expected: str) -> None:
 
     Raises
     ------
+    FileExistsError
+        If ``destination`` already exists.
     ValueError
         If the copied bytes differ; the incomplete destination is
         removed.

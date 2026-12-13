@@ -30,6 +30,9 @@ from atoms_helpers import (
 from temper.utils.file_paths import validate_relative_extxyz_path
 
 
+_LABELED_EXTXYZ = b"1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=0\nH 0 0 0 0 0 0\n"
+
+
 def required_info(filename: str = "sample.extxyz") -> dict:
     return {
         "name": "sample",
@@ -308,7 +311,7 @@ def test_grouped_domain_frame_references_and_filenames() -> None:
         ("domain", "first.extxyz", 2),
         ("domain", "second.extxyz", 0),
     ]
-    with pytest.raises(ValidationError, match="invalid file extension"):
+    with pytest.raises(ValidationError, match="extension"):
         GroupedDomain(
             domain="domain",
             info_entries=[],
@@ -518,9 +521,10 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
     domain_root = root / "domain"
     domain_root.mkdir(parents=True)
     for name in ("train.extxyz", "val.extxyz", "test.extxyz"):
-        (domain_root / name).write_text("", encoding="utf-8")
+        (domain_root / name).write_bytes(_LABELED_EXTXYZ)
     split_id = UUID("70f7b0c5-1894-5964-8e7c-89454fb0f52a")
     unit = TrainingUnit(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",
@@ -535,10 +539,12 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
         split_id=split_id,
         train_set="train.extxyz",
         val_set="val.extxyz",
+        test_set_group_names={"test.extxyz": "all"},
         test_sets=["test.extxyz"],
         root_path=root,
     )
     zeroshot_unit = TrainingUnit(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",
@@ -553,6 +559,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
         split_id=split_id,
         train_set=None,
         val_set=None,
+        test_set_group_names={"test.extxyz": "all"},
         test_sets=["test.extxyz"],
         root_path=root,
     )
@@ -565,7 +572,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
     assert "unit_type" not in unit.model_dump()
     assert unit.training_unit_id.version == 5
     assert unit.training_unit_id == UUID(
-        "467faf22-53ac-5605-a128-ea55a5a548cf"
+        "1557cfea-f2dc-534f-99e5-54a3a90c309c"
     )
     assert zeroshot_unit.training_unit_id != unit.training_unit_id
     unit.train_n_frames = 2
@@ -597,7 +604,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
     moved_domain_root = moved_root / "domain"
     moved_domain_root.mkdir(parents=True)
     for name in ("train.extxyz", "val.extxyz", "test.extxyz"):
-        (moved_domain_root / name).write_text("", encoding="utf-8")
+        (moved_domain_root / name).write_bytes(_LABELED_EXTXYZ)
     unit.root_path = moved_root
     assert unit.root_path == moved_root
     assert unit.training_unit_id == updated_training_unit_id
@@ -631,6 +638,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
     assert other_split.training_unit_id != unit.training_unit_id
 
     parentless_unit = TrainingUnit(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",
@@ -644,6 +652,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
         test_n_atoms=4,
         train_set="train.extxyz",
         val_set="val.extxyz",
+        test_set_group_names={"test.extxyz": "all"},
         test_sets=["test.extxyz"],
         root_path=moved_root,
     )
@@ -678,6 +687,7 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
         TrainingUnit.model_validate(tampered_payload)
     with pytest.raises(FileNotFoundError, match="missing.extxyz"):
         TrainingUnit(
+            required_metric_names=(),
             domain="domain",
             grouping_strategy="all",
             group_name="all",
@@ -691,12 +701,13 @@ def test_training_unit_validates_files_identity_updates_and_movable_root(
             test_n_atoms=0,
             train_set="missing.extxyz",
             test_sets=[],
+            test_set_group_names={},
             root_path=root,
         ).resolve_local_dataset_path("missing.extxyz")
 
-    converted = unit.model_copy(
-        update={
-            "dataset_sha256": {},
+    converted = TrainingUnit.model_validate(
+        unit.model_dump(exclude={"training_unit_id", "dataset_sha256"}) | {
+            "dataset_stress": {"test.extxyz": False},
             "train_set": None,
             "val_set": None,
             "train_n_frames": 0,
@@ -748,7 +759,7 @@ def test_training_unit_rejects_inconsistent_dataset_shapes(
     domain_root = tmp_path / "domain"
     domain_root.mkdir()
     for name in ("train.extxyz", "val.extxyz", "test.extxyz"):
-        (domain_root / name).write_text("", encoding="utf-8")
+        (domain_root / name).write_bytes(_LABELED_EXTXYZ)
     data: dict[str, object] = {
         "domain": "domain",
         "grouping_strategy": "all",
@@ -764,6 +775,8 @@ def test_training_unit_rejects_inconsistent_dataset_shapes(
         "train_set": None,
         "val_set": None,
         "test_sets": ["test.extxyz"],
+        "required_metric_names": (),
+        "test_set_group_names": {"test.extxyz": "all"},
         "root_path": tmp_path,
     }
     data.update(updates)
@@ -778,7 +791,7 @@ def test_training_unit_checks_every_referenced_dataset_file(
     domain_root = tmp_path / "domain"
     domain_root.mkdir()
     for name in ("train.extxyz", "val.xyz", "test.extxyz", "test.xyz"):
-        (domain_root / name).write_text("", encoding="utf-8")
+        (domain_root / name).write_bytes(_LABELED_EXTXYZ)
     base = {
         "domain": "domain",
         "grouping_strategy": "all",
@@ -794,6 +807,8 @@ def test_training_unit_checks_every_referenced_dataset_file(
         "train_set": None,
         "val_set": None,
         "test_sets": ["test.extxyz"],
+        "required_metric_names": (),
+        "test_set_group_names": {"test.extxyz": "all"},
         "root_path": tmp_path,
     }
 

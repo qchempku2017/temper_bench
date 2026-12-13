@@ -1,27 +1,31 @@
 """Defines persisted benchmark data units and their extxyz
 references."""
 
-from functools import cached_property
+from __future__ import annotations
+
 import json
-
-from temper.utils.extxyz import check_extxyz_properties, iter_extxyz_metadata
-from temper.utils.file_paths import validate_relative_extxyz_path
-
-from typing import Any, ClassVar, Literal
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 from uuid import UUID
 
 from pydantic import (
     Field,
     field_serializer,
     field_validator,
-    model_validator,
     ValidationInfo,
 )
 
-from temper.schemas.base import ManagedIdentityModel
+from temper.schemas.base import DomainName, ManagedIdentityModel
 from temper.utils.defaults import DEFAULT_SPLIT_RESULTS_DIR
-from temper.utils.file_hashing import file_sha256, _verification_cache
+from temper.utils.extxyz import check_extxyz_properties, iter_extxyz_metadata
+from temper.utils.file_hashing import (
+    cache_dataset_hashes,
+    file_sha256,
+    get_verification_cache,
+)
+from temper.utils.file_paths import validate_relative_extxyz_path
 
 _TRAINING_UNIT_ID_NAMESPACE = UUID("a219bd97-5b63-5dc1-8543-38d74c746ecf")
 
@@ -42,36 +46,67 @@ class TrainingUnit(ManagedIdentityModel):
         - A specific group produced by the grouping strategy.
         - A specific train-val split method.
         - A specific repeat_id among independent train-val-test splits
-        on the group using the method.
-            (The level of SplitGroup)
+          on the group using the method (The level of SplitGroup).
         - Either a specific training-frame checkpoint or the zero-shot
           evaluation derived from one independent train-val-test split.
 
     The unit contains extxyz file paths containing labeled data:
         - A training set (a single file path, fine-tuning only)
         - A validation set (a single file path, optional and fine-tuning
-        only)
+          only)
         - A test set (a list of file paths, each corresponding to a
-        tested group)
+          tested group)
 
-    Usually produced by src.temper.splitting.io
+    Usually produced by ``temper.splitting.io``
     ``write_all_sets_in_split_group_to_extxyz``. It describes benchmark
     input data; it does not train or evaluate an MLFF.
 
-    Fields remain mutable through validated reassignment. The
-    system-managed ``training_unit_id`` is stored, verified when loaded,
-    and regenerated when an identity-defining field changes.
-    ``root_path`` can be relocated without changing the identity.
+    Keep every exported file unchanged at its recorded location. To correct
+    a label, edit the original domain data and repeat grouping, splitting
+    and the affected experiments. To compare model settings on the same
+    data, use this unit in a new bundle.
 
     Parameters
     ----------
-    **data : object
-        Values for the attributes below. Normal construction reads the dataset
-        files, calculates missing hashes, and verifies supplied hashes before
-        finalizing training_unit_id. For remote loading or inspection without
-        source files, use model_validate or from_json_file with
-        context={"verify_files": False}. This preserves recorded hashes and
-        identities without reading datasets; it does not authorize execution.
+    domain : str
+        Domain directory beneath ``root_path``.
+    grouping_strategy, group_name : str
+        How the domain was grouped and which group supplies the training data.
+    method : str
+        Selection method used to order the training frames.
+    repeat_id : int
+        Zero-based repeat number within the group.
+    train_n_frames, val_n_frames, test_n_frames : int
+        Number of frames in each role, summed over all test files for testing.
+    train_n_atoms, val_n_atoms, test_n_atoms : int
+        Number of atoms summed over the frames in each role. Use zero for
+        training or validation when there is no corresponding file.
+    train_set : str or None
+        Training filename relative to the domain directory. Use None for
+        a zero-shot evaluation of the pretrained model.
+    test_sets : tuple[str, ...]
+        Ordered test filenames relative to the domain directory.
+    test_set_group_names : dict[str, str]
+        Source group for each test filename, including cross-group tests.
+    required_metric_names : tuple[str, ...]
+        Measurements selected for this domain. An empty tuple requests none.
+    val_set : str or None, optional
+        Validation filename relative to the domain directory, if exported.
+    root_path : pathlib.Path, optional
+        Split output root. Defaults to ``DEFAULT_SPLIT_RESULTS_DIR``.
+        Relative paths start at the current working directory. A leading
+        ``~`` expands to the user's home directory.
+    split_id : UUID or None, optional
+        ID of the parent split, if known.
+    training_unit_id : UUID or None, optional
+        Saved ID to verify. Omit it when creating a new unit.
+    dataset_sha256 : Mapping[str, str], optional
+        Recorded SHA-256 checksums by filename. Construction calculates
+        them for a new split and verifies supplied values before assigning
+        the unit ID.
+    dataset_stress : dict[str, bool], optional
+        Whether each file provides stress labels. Local construction
+        inspects the files. Metadata-only loading requires recorded values.
 
     Attributes
     ----------
@@ -96,7 +131,7 @@ class TrainingUnit(ManagedIdentityModel):
         Total atoms across the corresponding frames, with the same
         absence conventions as the frame counts.
     split_id : UUID or None
-        Identity of the SplitGroup that produced this unit. None is
+        Identity of the SplitGroup that produced this unit. None
         means no parent split was supplied during construction.
     training_unit_id : UUID or None
         Stored, system-managed identity. None requests identity creation
@@ -105,6 +140,13 @@ class TrainingUnit(ManagedIdentityModel):
     train_set : str or None
         Training filename, relative to root_path/domain; None for
         zero-shot.
+    required_metric_names : tuple[str, ...]
+        Domain-wide selection copied from the split. An empty tuple disables analysis.
+    dataset_stress : dict[str, bool]
+        Stress availability for each referenced file, verified locally and retained
+        for execution where the original datasets are unavailable.
+    test_set_group_names : dict[str, str]
+        Each exported test filename mapped to its source group.
     test_sets : tuple[str, ...]
         Test filenames, relative to root_path/domain, in evaluation
         order.
@@ -116,13 +158,10 @@ class TrainingUnit(ManagedIdentityModel):
         Relative roots resolve against the current working directory,
         not a JSON file's parent. Files are read from
         root_path/domain/filename.
-    dataset_sha256 : dict[str, str]
-        Dataset filenames mapped to hashes of the complete file bytes.
-        Missing or empty hashes are populated during normal construction.
-        Supplied hashes must cover exactly the referenced files and match
-        their bytes. With verify_files=False, an empty mapping stays empty
-        and supplied hashes are checked only for their format and coverage.
-        Remote submission requires populated hashes.
+    dataset_sha256 : Mapping[str, str]
+        Read-only checksums of the entire exported files. Metadata-only
+        inspection can preserve an empty mapping, but such a record
+        cannot be used for execution.
 
     Raises
     ------
@@ -134,12 +173,11 @@ class TrainingUnit(ManagedIdentityModel):
 
     Notes
     -----
-    Changing a source file does not mutate an already loaded Python
-    object's identity. Loading or submitting its hashed record detects
-    the mismatch. copy_with_refreshed_dataset_hashes() explicitly creates a new
-    identity from changed files. Hash caches live only for one creation,
-    packaging or submission operation; file size and modification time
-    are never used as proof of unchanged bytes.
+    Use ``context={"verify_files": False}`` with ``model_validate`` or
+    ``from_json_file`` to inspect metadata without the original files.
+    Remote execution checks the copied inputs against the recorded hashes.
+    Normal local loading, saving and packaging check the original files.
+    Changing a file does not update an existing object or its identity.
     """
 
     _IDENTITY_FIELD_NAME: ClassVar[str] = "training_unit_id"
@@ -156,11 +194,14 @@ class TrainingUnit(ManagedIdentityModel):
         "val_set",
         "dataset_sha256",
     )
+    _IDENTITY_SOURCE_NORMALIZERS: ClassVar[dict[str, Callable[[Any], Any]]] = {
+        "dataset_sha256": dict,
+    }
     _IDENTITY_NAMESPACE: ClassVar[UUID] = _TRAINING_UNIT_ID_NAMESPACE
     _IDENTITY_SCHEMA: ClassVar[str] = "temper.training-unit.v1"
     _IDENTITY_LABEL: ClassVar[str] = "training-unit"
 
-    domain: str
+    domain: DomainName
     grouping_strategy: str
     group_name: str
     method: str
@@ -193,6 +234,8 @@ class TrainingUnit(ManagedIdentityModel):
 
     train_set: str | None
 
+    required_metric_names: tuple[str, ...]
+    test_set_group_names: dict[str, str]
     test_sets: tuple[str, ...]
 
     val_set: str | None = None
@@ -202,126 +245,24 @@ class TrainingUnit(ManagedIdentityModel):
         validate_default=True,
     )
     training_unit_id: UUID | None = None
-    dataset_sha256: dict[str, str] = Field(default_factory=dict)
+    dataset_stress: dict[str, bool] = Field(default_factory=dict)
+    dataset_sha256: Mapping[str, str] = Field(default_factory=dict, frozen=True)
 
-    @model_validator(mode="before")
-    @classmethod
-    def _populate_and_verify_dataset_hashes(
-        cls, data: Any, info: ValidationInfo
-    ) -> Any:
-        if not isinstance(data, dict):
-            return data
-        hashes = data.get("dataset_sha256", {})
-        if not isinstance(hashes, dict):
-            raise ValueError("dataset_sha256 must be a filename-to-hash mapping.")
-        if not isinstance(data.get("test_sets"), (tuple, list)):
-            # Let field validation report missing or invalid test filenames.
-            return data
-        names = {
-            name
-            for name in (
-                *data.get("test_sets", ()),
-                data.get("train_set"),
-                data.get("val_set"),
-            )
-            if name
-        }
-        if hashes and set(hashes) != names:
-            raise ValueError(
-                "dataset_sha256 must cover exactly the training, validation"
-                " and test files."
-            )
-        if any(
-            not isinstance(h, str)
-            or len(h) != 64
-            or any(c not in "0123456789abcdef" for c in h)
-            for h in hashes.values()
-        ):
-            raise ValueError(
-                "Dataset digests must be lowercase SHA-256 strings."
-            )
-        context = info.context or {}
-        if context.get("verify_files", True):
-            domain = data.get("domain")
-            root_path = cls.load_monty_root_path(
-                data.get("root_path", DEFAULT_SPLIT_RESULTS_DIR)
-            )
-            if not isinstance(domain, str) or not isinstance(root_path, (str, Path)):
-                return data  # Field validation reports invalid path values.
-            domain_path = Path(domain)
-            if (
-                domain_path.is_absolute()
-                or domain_path.root
-                or len(domain_path.parts) != 1
-                or ".." in domain_path.parts
-            ):
-                raise ValueError("TrainingUnit domain must be one safe directory name.")
-            root = (Path(root_path) / domain).resolve()
-            cache = context.get("hash_cache")
-            if cache is None:
-                cache = _verification_cache.get()
-            if cache is None:
-                cache = {}
-            calculated: dict[str, str] = {}
-            for name in names:
-                validate_relative_extxyz_path(name)
-                path = (root / name).resolve()
-                if not path.is_relative_to(root):
-                    raise ValueError("Dataset escapes its domain directory.")
-                if path not in cache:
-                    cache[path] = file_sha256(path)
-                if hashes and cache[path] != hashes[name]:
-                    raise ValueError(
-                        f"Dataset bytes changed: {path}. Rebuild the training"
-                        " unit explicitly."
-                    )
-                calculated[name] = cache[path]
-            if not hashes:
-                data = dict(data)
-                data["dataset_sha256"] = calculated
-        return data
-
-    def copy_with_refreshed_dataset_hashes(
-        self, cache: dict[Path, str] | None = None
-    ) -> "TrainingUnit":
-        """Explicitly accept current dataset bytes and return a refreshed unit.
-
-        Normal construction already calculates missing hashes. Use this method
-        only when deliberately accepting changed datasets or refreshing a
-        metadata-only record; it discards the previous hashes and identity.
+    @field_serializer("dataset_sha256")
+    def _serialize_checksums(self, value: Mapping[str, str]) -> dict[str, str]:
+        """Write the read-only checksum mapping as ordinary JSON fields.
 
         Parameters
         ----------
-        cache : dict[Path, str] or None, optional
-            Dataset SHA-256 hashes to reuse, keyed by resolved absolute file
-            paths. A cached hash is used without rereading that file's bytes.
-            Files missing from the cache are read and hashed, and their hashes
-            are added to the supplied dictionary. If None, a fresh dictionary
-            is used and every distinct dataset file is read and hashed again.
-            Existing hashes stored on this training unit are not reused.
-            Share a cache only within one operation while the dataset files
-            remain unchanged; reusing it after a file changes would reuse an
-            outdated hash.
+        value : Mapping[str, str]
+            Original split filenames and recorded SHA-256 digests.
 
         Returns
         -------
-        TrainingUnit
-            Independent record with hashes for all datasets and an identity
-            recalculated from the updated record. The ID may remain the same
-            when its defining contents are unchanged. The original training
-            unit is unchanged. This also adds hashes to older records that
-            do not yet contain them.
-
-        Raises
-        ------
-        OSError
-            If a dataset cannot be read.
-        ValueError
-            If a reference is invalid or missing.
+        dict[str, str]
+            Independent dictionary suitable for serialization.
         """
-        cache = {} if cache is None else cache
-        data = self.model_dump(exclude={"training_unit_id", "dataset_sha256"})
-        return type(self).model_validate(data, context={"hash_cache": cache})
+        return dict(value)
 
     def resolve_local_dataset_path(self, filename: str) -> Path:
         """Resolve an original local dataset file within this unit's domain.
@@ -337,33 +278,23 @@ class TrainingUnit(ManagedIdentityModel):
         -------
         pathlib.Path
             Absolute path to an existing file, with symbolic links resolved.
-            A relative root_path is interpreted against the current working
-            directory. This locates the original local dataset, not the copied
-            input identified by a test manifest's execution_input_path.
+            A leading ``~`` expands to the user's home directory. A relative
+            root starts at the current working directory. This path points
+            to the original file. Execution copies have separate paths.
             No file contents are read or modified.
 
         Raises
         ------
         ValueError
-            If the filename or domain is invalid, the resolved path leaves
-            the domain directory, or the target is not an existing file.
+            If the filename is invalid, the resolved path leaves the domain
+            directory, or the target is not an existing file.
         TypeError
             If filename is not a string.
         OSError
             If filesystem path resolution fails.
         """
         validate_relative_extxyz_path(filename)
-        domain = Path(self.domain)
-        if (
-            domain.is_absolute()
-            or domain.root
-            or len(domain.parts) != 1
-            or ".." in domain.parts
-        ):
-            raise ValueError(
-                "TrainingUnit domain must be one safe directory name."
-            )
-        domain_root = (self.root_path / domain).resolve()
+        domain_root = (self.root_path.expanduser() / self.domain).resolve()
         source = (domain_root / filename).resolve()
         try:
             source.relative_to(domain_root)
@@ -377,8 +308,24 @@ class TrainingUnit(ManagedIdentityModel):
 
     @staticmethod
     def _dataset_has_stress(source: Path) -> bool:
-        """Return whether every frame has stress; require energy and
-        forces."""
+        """Inspect an extxyz file for consistent energy, force and stress labels.
+
+        Parameters
+        ----------
+        source : Path
+            Resolved local dataset file.
+
+        Returns
+        -------
+        bool
+            True when every frame has stress.
+
+        Raises
+        ------
+        ValueError
+            If the file is empty, a frame lacks energy or forces, or stress
+            availability varies between frames.
+        """
         has_stress: bool | None = None
         frame_count = 0
         for frame_index, frame in enumerate(iter_extxyz_metadata(source)):
@@ -396,74 +343,86 @@ class TrainingUnit(ManagedIdentityModel):
             raise ValueError(f"MLFF dataset is empty: {source}.")
         return bool(has_stress)
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        """Invalidate inspected labels when dataset references
-        change."""
-        super().__setattr__(name, value)
-        if name in {
-            "root_path",
-            "domain",
-            "train_set",
-            "val_set",
-            "test_sets",
-        }:
-            self.__dict__.pop("dataset_stress", None)
+    def has_stress(self, filename: str) -> bool:
+        """Look up stress availability without opening a dataset.
 
-    @cached_property
-    def dataset_stress(self) -> dict[str, bool]:
-        """Return cached stress availability by dataset filename.
+        Parameters
+        ----------
+        filename : str
+            Original relative training, validation or test filename.
 
-        Each dataset must have energy and forces on every frame and
-        consistent stress labels. Exported datasets are treated as
-        immutable after inspection.
+        Returns
+        -------
+        bool
+            True when every frame has stress labels.
+
+        Raises
+        ------
+        KeyError
+            If the filename is outside this training unit.
         """
-        filenames = (*self.test_sets, self.train_set, self.val_set)
-        return {
-            name: self._dataset_has_stress(self.resolve_local_dataset_path(name))
-            for name in dict.fromkeys(filenames)
-            if name is not None
-        }
-
-    @property
-    def training_has_stress(self) -> bool | None:
-        """Return training stress availability, or None for zero-shot
-        units."""
-        if self.train_set is None:
-            return None
-        result = self.dataset_stress[self.train_set]
-        if self.val_set and self.dataset_stress[self.val_set] != result:
-            raise ValueError(
-                "Training and validation datasets disagree on stress"
-                " availability."
-            )
-        return result
-
-    @property
-    def test_has_stress(self) -> list[bool]:
-        """Return stress availability in the same order as test_sets."""
-        return [self.dataset_stress[name] for name in self.test_sets]
+        return self.dataset_stress[filename]
 
     @property
     def unit_type(self) -> Literal["finetune", "zeroshot"]:
-        """Return the benchmark mode implied by the training-set
-        shape."""
+        """Return the benchmark mode implied by the training-set shape.
+
+        Returns
+        -------
+        Literal["finetune", "zeroshot"]
+            ``"finetune"`` when ``train_set`` is present, or ``"zeroshot"``
+            when ``train_set`` is ``None``.
+        """
         return "finetune" if self.train_set is not None else "zeroshot"
 
     @field_serializer("root_path")
     def serialize_root_path(self, value: Path) -> str:
-        """Serialize the movable root as a portable path string."""
+        """Serialize the movable root as a portable path string.
+
+        Parameters
+        ----------
+        value : pathlib.Path
+            Dataset root path to serialize.
+
+        Returns
+        -------
+        str
+            String representation of ``value``.
+        """
         return str(value)
 
     @field_serializer("split_id")
     def serialize_split_id(self, value: UUID | None) -> str | None:
-        """Serialize the parent identity as a standard UUID string."""
+        """Serialize the parent identity as a standard UUID string.
+
+        Parameters
+        ----------
+        value : uuid.UUID or None
+            Parent split identity to serialize.
+
+        Returns
+        -------
+        str or None
+            Canonical UUID string, or ``None`` when ``value`` is ``None``.
+        """
         return None if value is None else str(value)
 
     @field_validator("root_path", mode="before")
     @classmethod
     def load_monty_root_path(cls, value: Any) -> Any:
-        """Accept path dictionaries written by earlier Monty
-        encoders."""
+        """Accept path dictionaries written by earlier Monty encoders.
+
+        Parameters
+        ----------
+        value : Any
+            Raw ``root_path`` value or Monty-encoded ``pathlib`` dictionary.
+
+        Returns
+        -------
+        Any
+            Extracted path string if ``value`` is a Monty ``pathlib``
+            dictionary, otherwise ``value`` unchanged.
+        """
         if isinstance(value, dict) and value.get("@module") == "pathlib":
             return value.get("string", value)
         return value
@@ -471,20 +430,129 @@ class TrainingUnit(ManagedIdentityModel):
     @field_validator("split_id", mode="before")
     @classmethod
     def load_monty_split_id(cls, value: Any) -> Any:
-        """Accept UUID dictionaries written by Monty encoders."""
+        """Accept UUID dictionaries written by Monty encoders.
+
+        Parameters
+        ----------
+        value : Any
+            Raw ``split_id`` value or Monty-encoded ``uuid`` dictionary.
+
+        Returns
+        -------
+        Any
+            Extracted UUID string if ``value`` is a Monty ``uuid``
+            dictionary, otherwise ``value`` unchanged.
+        """
         if isinstance(value, dict) and value.get("@module") == "uuid":
             return value.get("string", value)
         return value
 
     def _validate_before_identity(self, info: ValidationInfo) -> None:
-        """Validate dataset shape and names without accessing local
-        source files.
+        """Validate dataset metadata and, on construction, verify local files.
 
-        Normal validation hashes datasets before this hook. Records also
-        travel inside remote bundles, where verify_files=False permits these
-        metadata checks without accessing original source files.
+        During ordinary construction (``verify_files=True``), hashes and
+        stress-label availability are read from ``root_path / domain`` and
+        populated before identity finalization. With ``verify_files=False``,
+        only recorded metadata are validated without accessing local files.
+
+        Parameters
+        ----------
+        info : ValidationInfo
+            Validation context. Set ``verify_files=False`` to inspect
+            recorded metadata without accessing the original split.
+
+        Raises
+        ------
+        ValueError
+            If any dataset filename is not a safe relative ``.extxyz`` path,
+            if a resolved file escapes its domain directory, if recorded
+            hashes or stress labels disagree with disk contents, if
+            ``dataset_sha256`` (when populated), ``dataset_stress``, or
+            ``test_set_group_names`` does not match the referenced datasets,
+            if any SHA-256 digest is malformed, if training and validation
+            datasets disagree on stress availability, if test or metric names
+            are not unique, or if frame/atom counts disagree with
+            ``unit_type`` or ``val_set``.
+        OSError
+            If a required source dataset file cannot be read during file
+            verification.
         """
+        names = set(self.test_sets)
+        names.update(
+            name for name in (self.train_set, self.val_set) if name is not None
+        )
+        for name in names:
+            validate_relative_extxyz_path(name)
 
+        if self.dataset_sha256:
+            if set(self.dataset_sha256) != names:
+                raise ValueError(
+                    "dataset_sha256 must cover exactly the training, "
+                    "validation and test files."
+                )
+            if any(
+                len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+                for digest in self.dataset_sha256.values()
+            ):
+                raise ValueError(
+                    "Dataset digests must be lowercase SHA-256 strings."
+                )
+
+        if not self._identity_initialized:
+            if (info.context or {}).get("verify_files", True):
+                if self.training_unit_id is not None and not self.dataset_sha256:
+                    raise ValueError(
+                        "Saved training unit has no dataset checksums. "
+                        "Regroup and split the original domain data."
+                    )
+                root = (self.root_path.expanduser() / self.domain).resolve()
+                cache = get_verification_cache()
+                hashes: dict[str, str] = {}
+                stress: dict[str, bool] = {}
+                for name in names:
+                    path = (root / name).resolve()
+                    if not path.is_relative_to(root):
+                        raise ValueError("Dataset escapes its domain directory.")
+                    cached = cache.get(path) if cache is not None else None
+                    digest = cached[0] if cached is not None else file_sha256(path)
+                    if self.dataset_sha256 and digest != self.dataset_sha256[name]:
+                        raise ValueError(
+                            f"Dataset bytes changed: {path}. Restore the original "
+                            "split file or regroup and split the corrected domain data."
+                        )
+                    hashes[name] = digest
+                    if cached is None:
+                        stress[name] = self._dataset_has_stress(path)
+                        if cache is not None:
+                            cache[path] = digest, stress[name]
+                    else:
+                        stress[name] = cached[1]
+                if self.dataset_stress and self.dataset_stress != stress:
+                    raise ValueError(
+                        "Recorded stress availability differs from the dataset labels."
+                    )
+                object.__setattr__(self, "dataset_sha256", hashes)
+                object.__setattr__(self, "dataset_stress", stress)
+            object.__setattr__(self, "dataset_sha256", MappingProxyType(self.dataset_sha256))
+
+        if set(self.dataset_stress) != names:
+            raise ValueError("dataset_stress must cover exactly the referenced datasets.")
+        if (
+                self.train_set and self.val_set
+                and self.has_stress(self.train_set) != self.has_stress(self.val_set)
+        ):
+            raise ValueError("Training and validation datasets disagree on stress availability.")
+        if set(self.test_set_group_names) != set(self.test_sets) or any(
+            not group.strip() for group in self.test_set_group_names.values()
+        ):
+            raise ValueError("test_set_group_names must name the group of every test file.")
+        if len(set(self.test_sets)) != len(self.test_sets):
+            raise ValueError("Test filenames must be unique.")
+        if len(set(self.required_metric_names)) != len(self.required_metric_names) or any(
+            not name.strip() for name in self.required_metric_names
+        ):
+            raise ValueError("Metric names must be distinct and nonempty.")
         if self.unit_type == "finetune":
             if self.train_n_frames <= 0:
                 raise ValueError(
@@ -494,6 +562,28 @@ class TrainingUnit(ManagedIdentityModel):
                 raise ValueError(
                     "Fine-tuning TrainingUnit requires train_n_atoms > 0."
                 )
+            if self.val_set is not None:
+                if self.val_n_frames <= 0:
+                    raise ValueError(
+                        "Fine-tuning TrainingUnit with val_set requires "
+                        "val_n_frames > 0."
+                    )
+                if self.val_n_atoms <= 0:
+                    raise ValueError(
+                        "Fine-tuning TrainingUnit with val_set requires "
+                        "val_n_atoms > 0."
+                    )
+            else:
+                if self.val_n_frames != 0:
+                    raise ValueError(
+                        "Fine-tuning TrainingUnit without val_set requires "
+                        "val_n_frames == 0."
+                    )
+                if self.val_n_atoms != 0:
+                    raise ValueError(
+                        "Fine-tuning TrainingUnit without val_set requires "
+                        "val_n_atoms == 0."
+                    )
         else:
             if self.train_n_frames != 0:
                 raise ValueError(
@@ -516,24 +606,8 @@ class TrainingUnit(ManagedIdentityModel):
                     "Zero-shot TrainingUnit requires val_n_atoms == 0."
                 )
 
-        def _check_extxyz_file(f: str) -> None:
-            file_path = self.root_path / self.domain / f
 
-            if file_path.suffix != ".extxyz":
-                raise ValueError(
-                    f"Dataset file must have .extxyz extension, got: {f}."
-                )
-
-        if self.train_set is not None:
-            _check_extxyz_file(self.train_set)
-
-        if self.val_set is not None:
-            _check_extxyz_file(self.val_set)
-
-        for filename in self.test_sets:
-            _check_extxyz_file(filename)
-
-
+@cache_dataset_hashes()
 def load_training_units(
     path: str | Path, *, verify_files: bool = True
 ) -> list[TrainingUnit]:
@@ -543,16 +617,14 @@ def load_training_units(
     Parameters
     ----------
     path : str or Path
-        JSON manifest path, relative to the current working directory.
-        Dataset root_path values retain their own current-directory
-        interpretation.
+        JSON manifest path. Expands ``~`` and resolves relative paths against
+        the current working directory. Dataset ``root_path`` values retain
+        their own current-directory interpretation.
     verify_files : bool, default True
-        True reads datasets to calculate missing hashes or verify supplied
-        hashes before checking identities. False preserves recorded hashes
-        without reading datasets, permitting inspection when source files are
-        unavailable. Remote submission still verifies those files separately.
-        A saved identity based on empty hashes cannot be reused after adding
-        hashes; load it with False and explicitly refresh that unit instead.
+        True verifies saved checksums against the original files. False
+        preserves recorded values without opening the datasets, for
+        inspection only. A changed file requires a new split from the
+        corrected domain data.
 
     Returns
     -------
@@ -568,10 +640,11 @@ def load_training_units(
     OSError
         If the manifest or a required dataset cannot be read.
     """
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    resolved_path = Path(path).expanduser().resolve()
+    data = json.loads(resolved_path.read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("Training-unit manifest must contain a JSON list.")
-    context = {"verify_files": verify_files, "hash_cache": {}}
+    context = {"verify_files": verify_files}
     return [
         TrainingUnit.model_validate(item, context=context) for item in data
     ]

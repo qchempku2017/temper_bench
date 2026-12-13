@@ -123,6 +123,15 @@ def test_construction_reuses_hashes_only_within_one_operation(
         Counts file reads during automatic hash calculation.
     """
     calls: list[Path] = []
+    inspections: list[Path] = []
+    inspect_stress = TrainingUnit._dataset_has_stress
+
+    def counted_stress(path: Path) -> bool:
+        """Record each inspection and read the actual stress labels."""
+        inspections.append(path)
+        return inspect_stress(path)
+
+    monkeypatch.setattr(TrainingUnit, "_dataset_has_stress", staticmethod(counted_stress))
 
     def counted_hash(path: str | Path) -> str:
         calls.append(Path(path))
@@ -137,5 +146,105 @@ def test_construction_reuses_hashes_only_within_one_operation(
         second = TrainingUnit(**(data | {"repeat_id": first.repeat_id + 1}))
     assert first.training_unit_id != second.training_unit_id
     assert len(calls) == len(set(calls)) == len(first.dataset_sha256)
+    assert inspections == calls
     TrainingUnit(**data)
     assert len(calls) == 2 * len(first.dataset_sha256)
+    assert inspections == calls
+
+
+def test_recorded_checksums_are_read_only(finetune_training_unit: TrainingUnit) -> None:
+    """Preserve the original file checksums during edits and copying.
+
+    Parameters
+    ----------
+    finetune_training_unit : TrainingUnit
+        Verified unit with original labels on disk.
+    """
+    unit = finetune_training_unit
+    before = unit.model_dump()
+    with pytest.raises(TypeError):
+        unit.dataset_sha256[unit.test_sets[0]] = "0" * 64
+    with pytest.raises(ValueError, match="frozen"):
+        unit.dataset_sha256 = {}
+    with pytest.raises(ValueError, match="Cannot replace"):
+        unit.model_copy(update={"dataset_sha256": {}})
+    assert unit.model_dump() == before
+    with pytest.raises(ValueError, match="no dataset checksums"):
+        TrainingUnit.model_validate(before | {"dataset_sha256": {}})
+
+
+def test_stress_metadata_is_verified_on_local_load(finetune_training_unit: TrainingUnit) -> None:
+    """Reject recorded stress flags that disagree with the original labels.
+
+    Parameters
+    ----------
+    finetune_training_unit : TrainingUnit
+        Local unit whose source datasets all have stress labels.
+    """
+    data = finetune_training_unit.model_dump()
+    data["dataset_stress"][finetune_training_unit.test_sets[0]] = False
+    with pytest.raises(ValueError, match="stress availability differs"):
+        TrainingUnit.model_validate(data)
+    del data["dataset_stress"]
+    with pytest.raises(ValueError, match="dataset_stress"):
+        TrainingUnit.model_validate(data, context={"verify_files": False})
+
+
+def test_training_unit_validates_domain_hashes_val_set_and_empty_stress(
+    finetune_training_unit: TrainingUnit,
+) -> None:
+    """Enforce domain, SHA-256, and val_set invariants even without local I/O."""
+    data = finetune_training_unit.model_dump(exclude={"training_unit_id"})
+    bad_domain = data | {"domain": "../escape"}
+    with pytest.raises(ValueError, match="single path component"):
+        TrainingUnit.model_validate(bad_domain, context={"verify_files": False})
+
+    bad_hash_format = data | {
+        "dataset_sha256": {
+            **data["dataset_sha256"],
+            finetune_training_unit.test_sets[0]: "not-a-sha256",
+        }
+    }
+    with pytest.raises(ValueError, match="SHA-256"):
+        TrainingUnit.model_validate(
+            bad_hash_format, context={"verify_files": False}
+        )
+
+    bad_hash_keys = data | {
+        "dataset_sha256": {finetune_training_unit.test_sets[0]: "a" * 64}
+    }
+    with pytest.raises(ValueError, match="cover exactly"):
+        TrainingUnit.model_validate(
+            bad_hash_keys, context={"verify_files": False}
+        )
+
+    no_val_hashes = {
+        k: v
+        for k, v in data["dataset_sha256"].items()
+        if k != finetune_training_unit.val_set
+    }
+    no_val_stress = {
+        k: v
+        for k, v in data["dataset_stress"].items()
+        if k != finetune_training_unit.val_set
+    }
+    inconsistent_val = data | {
+        "val_set": None,
+        "val_n_frames": 2,
+        "dataset_sha256": no_val_hashes,
+        "dataset_stress": no_val_stress,
+    }
+    with pytest.raises(ValueError, match="val_n_frames"):
+        TrainingUnit.model_validate(
+            inconsistent_val, context={"verify_files": False}
+        )
+
+    recomputed = TrainingUnit(
+        **(
+            finetune_training_unit.model_dump(
+                exclude={"training_unit_id", "dataset_stress"}
+            )
+            | {"dataset_stress": {}}
+        )
+    )
+    assert recomputed.dataset_stress == finetune_training_unit.dataset_stress
