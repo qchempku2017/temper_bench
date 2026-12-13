@@ -1,13 +1,17 @@
-"""Write JSON files atomically and coordinate writers with file locks."""
+"""Write structured files atomically, format YAML, and coordinate file locks."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import tempfile
-from collections.abc import Iterator
+from typing import Any, TextIO
+
+from ruamel.yaml import YAML
 
 
 @contextmanager
@@ -37,7 +41,8 @@ def store_lock(root: Path) -> Iterator[None]:
         later.
     """
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".temper.lock").open("a+b") as stream:
+    lock_path = root / ".temper.lock"
+    with lock_path.open("a+b") as stream:
         # Adds an exclusive lock file here. If a process acquires the
         # lock, the OS
         # will prohibit any other process that explicitly uses this
@@ -53,9 +58,16 @@ def store_lock(root: Path) -> Iterator[None]:
             stream.flush()
         stream.seek(0)
         if os.name == "nt":
+            import errno
             import msvcrt
 
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise BlockingIOError(
+                    error.errno or errno.EACCES,
+                    f"Store lock is held by another process: {lock_path}",
+                ) from error
         else:
             import fcntl
 
@@ -105,23 +117,73 @@ def write_json_atomically(path: Path, value: object) -> None:
     Temporary files are removed on exit. This function does not lock out
     other writers; use ``store_lock`` when coordinating changes to the store.
     """
+    with atomic_text_writer(path) as stream:
+        json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
+        stream.write("\n")
+
+
+@contextmanager
+def atomic_text_writer(path: Path) -> Iterator[TextIO]:
+    """Stream UTF-8 text to a temporary file and replace the destination on success.
+
+    Parameters
+    ----------
+    path : Path
+        Output path in an existing directory, relative to the working directory
+        unless absolute. Exceptions while writing preserve the previous file.
+
+    Yields
+    ------
+    TextIO
+        Writable text stream with newline-separated records.
+
+    Raises
+    ------
+    OSError
+        If creating, flushing, replacing or synchronizing the output fails.
+    """
     descriptor, temporary = tempfile.mkstemp(
         prefix=".temper-", dir=path.parent
     )
     try:
-        with os.fdopen(
-            descriptor, "w", encoding="utf-8", newline="\n"
-        ) as stream:
-            json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
-            stream.write("\n")
+        try:
+            stream = os.fdopen(
+                descriptor, "w", encoding="utf-8", newline="\n"
+            )
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         if os.name != "nt":
-            descriptor = os.open(path.parent, os.O_RDONLY)
+            dir_descriptor = os.open(path.parent, os.O_RDONLY)
             try:
-                os.fsync(descriptor)
+                os.fsync(dir_descriptor)
             finally:
-                os.close(descriptor)
+                os.close(dir_descriptor)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def dict_to_yaml_text(value: dict[str, Any]) -> str:
+    """Serialize a dictionary as readable block-style YAML text.
+
+    Parameters
+    ----------
+    value : dict[str, Any]
+        Mapping containing YAML-serializable keys and values.
+
+    Returns
+    -------
+    str
+        YAML text formatted with block-style mappings, ready to write to a
+        UTF-8 text file.
+    """
+    yaml = YAML()
+    yaml.default_flow_style = False
+    stream = StringIO()
+    yaml.dump(value, stream)
+    return stream.getvalue()
