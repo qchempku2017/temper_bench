@@ -633,8 +633,7 @@ def test_referenced_bundle_is_required_and_cannot_change_identity(
     source_bundle: MLFFTrainBundle,
     resource: RemoteResource,
 ) -> None:
-    """Reject missing or changed shared bundles and protect them from CLI
-    refresh.
+    """Reject a missing shared bundle or one with a different ID.
 
     Parameters
     ----------
@@ -645,20 +644,10 @@ def test_referenced_bundle_is_required_and_cannot_change_identity(
     resource : RemoteResource
         Execution settings for the simulated backend.
     """
-    from temper.entrypoints.job import job_cli
-    from temper.entrypoints.main import main_parser
-
     manager, _ = managed
     record = manager.submit(source_bundle, resource)
     root = manager.store.path(record)
     shared = root.parent / "bundle.json"
-    original = shared.read_bytes()
-    args = main_parser().parse_args(
-        ["job", "refresh_bundle_identity", str(shared)]
-    )
-    with pytest.raises(ValueError, match="existing attempts"):
-        job_cli(args)
-    assert shared.read_bytes() == original
     changed = source_bundle.model_copy(
         update={
             "training_unit": source_bundle.training_unit.model_copy(
@@ -1265,178 +1254,6 @@ def test_environment_is_frozen_per_family(
         record.resource["resolved_environment"]["conda_environment"]
         == "mace-env"
     )
-
-
-@pytest.mark.parametrize(
-    "scenario",
-    ["rename", "unchanged", "conflict", "write_failure", "rename_failure", "attempt"],
-)
-def test_cli_refresh_managed_bundle_directory(
-    source_bundle: MLFFTrainBundle,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    scenario: str,
-) -> None:
-    """Keep managed directory names consistent and preserve files on failure.
-
-    Parameters
-    ----------
-    source_bundle : MLFFTrainBundle
-        Bundle with accessible datasets and current hashes.
-    tmp_path : Path
-        Isolated root for the managed bundle directories.
-    monkeypatch : pytest.MonkeyPatch
-        Fixture for simulating failure to replace the JSON file.
-    capsys : pytest.CaptureFixture[str]
-        Captured command output, including the final bundle path.
-    scenario : str
-        Successful rename, unchanged identity, occupied destination,
-        failed JSON write or directory rename, or existing attempt protection.
-    """
-    from temper.entrypoints.job import job_cli
-    from temper.entrypoints.main import main_parser
-    from temper.job_management.paths import bundle_directory
-    import temper.utils.file_writing as storage
-
-    data = source_bundle.model_dump(mode="json")
-    if scenario != "unchanged":
-        data.pop("mlff_train_bundle_id")
-        data["training_unit"].pop("training_unit_id")
-        data["training_unit"].pop("dataset_sha256")
-    original_bundle = MLFFTrainBundle.model_validate(data, context={"verify_files": False})
-    source = bundle_directory(tmp_path, original_bundle) / "bundle.json"
-    source.parent.mkdir(parents=True)
-    original_bundle.to_json_file(source, context={"verify_files": False})
-    original = source.read_text(encoding="utf-8")
-    companion = source.parent / "notes.txt"
-    companion.write_text("Preserve this file", encoding="utf-8")
-    destination = bundle_directory(tmp_path, source_bundle) / "bundle.json"
-    if scenario == "conflict":
-        destination.parent.mkdir()
-        destination.write_text("Existing destination", encoding="utf-8")
-    elif scenario == "attempt":
-        attempt = source.parent / "attempt_001"
-        attempt.mkdir()
-        (attempt / "job.json").write_text("{}", encoding="utf-8")
-    elif scenario == "write_failure":
-        def fail_replace(source_path: str, destination_path: Path) -> None:
-            raise OSError("Simulated replacement failure")
-
-        monkeypatch.setattr(storage.os, "replace", fail_replace)
-    elif scenario == "rename_failure":
-        def fail_rename(self: Path, target: str | Path) -> Path:
-            raise OSError("Simulated directory rename failure")
-
-        monkeypatch.setattr(Path, "rename", fail_rename)
-    args = main_parser().parse_args(
-        ["job", "refresh_bundle_identity", str(source)]
-    )
-    if scenario in {"conflict", "write_failure", "rename_failure", "attempt"}:
-        with pytest.raises((ValueError, OSError)):
-            job_cli(args)
-        assert source.read_text(encoding="utf-8") == original
-        assert companion.exists()
-        if scenario == "conflict":
-            assert destination.read_text(encoding="utf-8") == "Existing destination"
-        else:
-            assert not destination.parent.exists()
-    else:
-        assert job_cli(args) == 0
-        refreshed = MLFFTrainBundle.from_json_file(destination)
-        assert refreshed.mlff_train_bundle_id == source_bundle.mlff_train_bundle_id
-        assert refreshed.files is None
-        assert (destination.parent / companion.name).read_text() == "Preserve this file"
-        assert str(destination.resolve()) in capsys.readouterr().out
-        if scenario == "rename":
-            assert not source.parent.exists()
-        assert len(list(tmp_path.glob("*/*/bundle__*/bundle.json"))) == 1
-
-
-def test_cli_refresh_bundle_identity_replaces_bundle(
-    source_bundle: MLFFTrainBundle, tmp_path: Path
-) -> None:
-    """Replace a legacy bundle at its existing path with a hashed identity.
-
-    Parameters
-    ----------
-    source_bundle : MLFFTrainBundle
-        Valid bundle with accessible local datasets.
-    tmp_path : Path
-        Temporary directory for the bundle being replaced.
-    """
-    from temper.entrypoints.main import main
-
-    source = tmp_path / "old.json"
-    data = source_bundle.model_dump(mode="json")
-    data.pop("mlff_train_bundle_id")
-    data["training_unit"].pop("training_unit_id")
-    data["training_unit"].pop("dataset_sha256")
-    legacy = MLFFTrainBundle.model_validate(data, context={"verify_files": False})
-    legacy.to_json_file(source, context={"verify_files": False})
-    original = source.read_text(encoding="utf-8")
-    with pytest.raises(SystemExit) as result:
-        main(["job", "refresh_bundle_identity", str(source)])
-    assert result.value.code == 0
-    refreshed = MLFFTrainBundle.from_json_file(source)
-    assert source.read_text() != original
-    assert (
-        refreshed.training_unit.dataset_sha256
-        == source_bundle.training_unit.dataset_sha256
-    )
-    assert refreshed.mlff_train_bundle_id != legacy.mlff_train_bundle_id
-    assert refreshed.files is None
-    assert list(tmp_path.glob("*.json")) == [source]
-
-
-@pytest.mark.parametrize("failure", ["missing_dataset", "replacement"])
-def test_cli_refresh_preserves_bundle_on_failure(
-    source_bundle: MLFFTrainBundle,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    """Keep the original bundle if dataset reading or file replacement fails.
-
-    Parameters
-    ----------
-    source_bundle : MLFFTrainBundle
-        Valid bundle with accessible local datasets.
-    tmp_path : Path
-        Temporary directory for the bundle being replaced.
-    monkeypatch : pytest.MonkeyPatch
-        Fixture used to simulate a failed filesystem replacement.
-    failure : str
-        Either missing_dataset to remove an input, or replacement to
-        fail the final filesystem operation after writing the temporary
-        bundle.
-    """
-    import argparse
-    import temper.utils.file_writing as storage
-    from temper.entrypoints.job import add_job_parser, job_cli
-
-    source = tmp_path / "bundle.json"
-    source_bundle.to_json_file(source)
-    original = source.read_bytes()
-    parser = argparse.ArgumentParser()
-    add_job_parser(parser.add_subparsers())
-    args = parser.parse_args(["job", "refresh_bundle_identity", str(source)])
-    assert not hasattr(args, "bundle_write_root")
-    assert not hasattr(args, "output")
-    if failure == "missing_dataset":
-        source_bundle.training_unit.resolve_local_dataset_path(
-            source_bundle.training_unit.test_sets[0]
-        ).unlink()
-    else:
-
-        def fail_replace(source_path: str, destination_path: Path) -> None:
-            raise OSError("Simulated replacement failure")
-
-        monkeypatch.setattr(storage.os, "replace", fail_replace)
-    with pytest.raises((ValueError, OSError)):
-        job_cli(args)
-    assert source.read_bytes() == original
-    assert not list(tmp_path.glob(".temper-*"))
 
 
 def test_submit_discovers_bundles_but_not_attempts(

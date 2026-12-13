@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
 
 from temper.job_management.manager import JobManager
-from temper.job_management.paths import bundle_directory
-from temper.utils.file_writing import store_lock
-from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.job_management.schemas.resources import RemoteResource
 
 
@@ -54,8 +50,8 @@ def add_job_parser(subparsers: argparse._SubParsersAction) -> None:
                 " replacement. Confirmed failures are collected and cleaned"
                 " before retrying; cancelled jobs require --retry-cancelled."
                 " Use --preview to inspect these decisions without changing"
-                " remote jobs or files. Bundles need dataset hashes; use"
-                " refresh_bundle_identity for older bundles."
+                " remote jobs or files. If dataset checksums are missing,"
+                " regenerate the split from the original domain data."
             ),
         ),
         "list": (
@@ -149,48 +145,11 @@ def add_job_parser(subparsers: argparse._SubParsersAction) -> None:
                 " without an interactive question."
             ),
         ),
-        "refresh_bundle_identity": (
-            "Recompute dataset hashes and update the bundle and directory ID.",
-            (
-                "Read the bundle's local dataset files, recompute their hashes"
-                " and the training-unit and bundle IDs, and replace the bundle"
-                " and rename its bundle__ directory to include the new ID."
-                " Standalone JSON files keep their paths. Bundles with existing"
-                " attempts cannot be"
-                " refreshed; create a separate bundle for the changed"
-                " experiment. Use after intentionally changing dataset"
-                " contents or for bundles without dataset hashes. Clear"
-                " packaged file locations; the refreshed bundle must be"
-                " packaged again before training or evaluation. Dataset files"
-                " must be accessible. The original file remains intact until"
-                " the replacement is ready. No job is submitted. Print the"
-                " resulting bundle ID and bundle path."
-            ),
-        ),
     }
     for name, (summary, description) in command_help.items():
         command = commands.add_parser(
             name, help=summary, description=description
         )
-        if name == "refresh_bundle_identity":
-            command.add_argument(
-                "bundle",
-                type=Path,
-                metavar="BUNDLE_JSON",
-                help=(
-                    "Path to the existing bundle JSON to refresh."
-                    " inspect, logs, cancel, and attach use a bundle ID to"
-                    " select saved job attempts; this command edits the bundle"
-                    " file itself and may change its ID. A bundle.json in a"
-                    " bundle__ directory moves with that directory to its new"
-                    " ID-based name; standalone JSON files keep their paths."
-                    " Relative paths"
-                    " use the current working directory, as does the training"
-                    " unit's root_path when relative; dataset paths are not"
-                    " relative to this bundle."
-                ),
-            )
-            continue
         command.add_argument(
             "--bundle-write-root",
             type=Path,
@@ -219,22 +178,24 @@ def add_job_parser(subparsers: argparse._SubParsersAction) -> None:
                     " Relative paths use the current working directory."
                 ),
             )
-        require_bundle_id = name in {"inspect", "logs", "cancel", "attach"}
+        require_bundle_id = name in {
+            "inspect",
+            "logs",
+            "cancel",
+            "attach",
+        }
         command.add_argument(
             "--bundle-id",
             required=require_bundle_id,
             metavar="ID",
             help=(
-                "Full bundle ID shown by job list; must match exactly, not"
-                " a prefix. "
+                "Full bundle ID shown by job list or job submit --preview;"
+                " must match exactly, not a prefix. "
             )
             + (
                 "Selects attempts for this bundle."
                 if require_bundle_id
-                else (
-                    "If omitted, include all bundle IDs that match the"
-                    " other filters."
-                )
+                else "If omitted, include all bundle IDs matching the other filters."
             ),
         )
         if name not in {"cancel", "attach"}:
@@ -402,9 +363,9 @@ def add_job_parser(subparsers: argparse._SubParsersAction) -> None:
                 )
                 if name == "abandon"
                 else (
-                    "Print full job records and submission errors as a JSON"
-                    " object with attempts and errors fields instead of a"
-                    " status listing."
+                    "Print full job records as a JSON object with attempts"
+                    " and errors fields (operational errors are recorded in"
+                    " each attempt's error field) instead of a status listing."
                 )
                 + (
                     " Omits the log file path listing."
@@ -413,107 +374,6 @@ def add_job_parser(subparsers: argparse._SubParsersAction) -> None:
                 )
             ),
         )
-
-
-def _refresh_bundle_identity(path: Path) -> tuple[MLFFTrainBundle, Path]:
-    """Recompute dataset hashes and IDs, then save the updated bundle.
-
-    Use this after intentionally changing dataset contents, or to add hashes
-    to an older bundle. The dataset hashes describe the files' current bytes;
-    they determine the training-unit ID, which in turn affects the bundle ID.
-    Bundles already used by recorded job attempts cannot be refreshed because
-    those attempts must remain associated with their original experiment.
-
-    Parameters
-    ----------
-    path : pathlib.Path
-        Existing bundle JSON file. Relative paths use the current working
-        directory. Dataset paths follow the training unit's stored root_path
-        and domain; a relative root_path also uses the working directory,
-        not the directory containing this JSON file.
-        A file named bundle.json inside a directory starting with bundle__
-        is treated as part of the root/model/domain/bundle directory layout.
-        Its store root is locked, and its containing directory is renamed
-        to the name derived from the refreshed bundle if necessary. Other
-        files in that directory move with it. Standalone JSON files keep
-        their paths and do not acquire a store lock.
-
-    Returns
-    -------
-    refreshed : MLFFTrainBundle
-        Saved bundle with freshly calculated dataset hashes and identities.
-        Its files attribute is reset to None because previously recorded
-        packaged file locations no longer describe a prepared experiment.
-        Package it again before training or evaluation. No input datasets
-        are copied and no calculation is launched by this function.
-    destination : pathlib.Path
-        Absolute path to the saved JSON file after any directory rename.
-        Use this path for subsequent operations; the input path may no
-        longer exist.
-
-    Raises
-    ------
-    ValueError
-        If the bundle is invalid, a job.json exists beside it or inside an
-        attempt_* subdirectory, or the new directory name is already occupied.
-    OSError
-        If an input cannot be read, the store lock cannot be acquired, or
-        renaming, writing, or synchronizing files to storage fails.
-
-    Notes
-    -----
-    Stored dataset hashes are not checked against the current files before
-    refreshing: changed contents are the reason to call this function.
-    The JSON is replaced only after its complete replacement is written.
-    Directory renaming and JSON replacement are separate operations. If
-    writing fails while the original JSON remains, the function attempts to
-    restore the old directory name. If replacement has already succeeded,
-    it keeps the new name. Abrupt termination can interrupt these steps;
-    rerun refresh using the file's current path to reconcile the name and ID.
-    """
-    path = path.resolve()
-    managed = (
-        path.name == "bundle.json" and path.parent.name.startswith("bundle__")
-    )
-    root = path.parents[3] if managed and len(path.parents) > 3 else None
-    with store_lock(root) if root is not None else nullcontext():
-        if (
-            any(path.parent.glob("attempt_*/job.json"))
-            or (path.parent / "job.json").exists()
-        ):
-            raise ValueError(
-                "Cannot refresh a bundle used by existing attempts. "
-                "Create a separate bundle for the changed experiment."
-            )
-        original = path.read_bytes()
-        bundle = MLFFTrainBundle.from_json_file(
-            path, context={"verify_files": False}
-        )
-        # This will recompute data set hashes and the training-unit and bundle IDs.
-        unit = bundle.training_unit.copy_with_refreshed_dataset_hashes()
-        refreshed = bundle.model_copy(
-            update={"training_unit": unit, "files": None}
-        )
-        destination = path
-        if root is not None:
-            destination = path.parent.with_name(
-                bundle_directory(root, refreshed).name
-            ) / path.name
-        if destination != path:
-            if destination.parent.exists() or destination.parent.is_symlink():
-                raise ValueError(
-                    f"Refreshed bundle directory already exists: {destination.parent}"
-                )
-            path.parent.rename(destination.parent)
-        try:
-            refreshed.to_json_file(destination)
-        except BaseException:
-            # A directory fsync can fail after the JSON replacement succeeds.
-            # In that case keep the new directory name with the new contents.
-            if destination != path and destination.read_bytes() == original:
-                destination.parent.rename(path.parent)
-            raise
-        return refreshed, destination
 
 
 def _abandon_cli(args: argparse.Namespace, manager: JobManager) -> int:
@@ -541,6 +401,8 @@ def _abandon_cli(args: argparse.Namespace, manager: JobManager) -> int:
         If an attempt changed after review or is no longer eligible.
     OSError
         If saved history cannot be read or updated, or its lock is unavailable.
+    KeyboardInterrupt
+        If the user interrupts the interactive confirmation prompt.
     """
     candidates = manager.plan_abandonment(
         bundle_id=args.bundle_id, resource=args.resource, domain=args.domain
@@ -591,7 +453,7 @@ def _abandon_cli(args: argparse.Namespace, manager: JobManager) -> int:
         print("Abandon these attempts? [y/N] ", end="", file=stream, flush=True)
         try:
             confirmed = input().strip().lower() in {"y", "yes"}
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print(file=stream)
             confirmed = False
     if not confirmed:
@@ -636,11 +498,7 @@ def job_cli(args: argparse.Namespace) -> int:
     Parameters
     ----------
     args : argparse.Namespace
-        Parsed arguments from add_job_parser. The
-        refresh_bundle_identity command replaces the selected bundle
-        after recomputing dataset hashes and identities, renames managed
-        bundle directories to include the new ID, and
-        clears its packaged file locations. The submit command reads all
+        Parsed arguments from add_job_parser. The submit command reads all
         model/domain/bundle-level bundles under the selected
         bundle-write root; it does not read bundles inside attempt
         directories. Repeating submit checks existing attempts before
@@ -665,37 +523,20 @@ def job_cli(args: argparse.Namespace) -> int:
     Raises
     ------
     ValueError
-        If the command input is invalid, a required dataset is missing,
-        a refresh would replace a bundle used by existing attempts, or the
-        refreshed directory name is already occupied. Also raised when
+        If the command input is invalid, a required dataset has changed,
         preview is combined with watching, or reviewed abandonment candidates
         changed before confirmation was applied.
     OSError
         If an input or saved job record cannot be read or written, or the
-        store lock is unavailable. When refreshing a bundle, its original
-        contents are retained until replacement is ready.
+        store lock is unavailable.
     KeyboardInterrupt
         If watching is stopped; remote calculations continue.
-
-    Notes
-    -----
-    Refresh treats ``bundle.json`` inside a ``bundle__`` directory as a
-    managed bundle in the root/model/domain/bundle layout and locks that
-    root. It prints the final path after renaming. The directory rename
-    and JSON replacement are separate filesystem operations. A failed write
-    before replacement restores the old directory name when possible;
-    abrupt process termination can leave the rename incomplete. Rerunning
-    refresh at the file's current path reconciles its directory name.
     """
     action = args.job_command
     if action == "submit" and args.preview and args.keep_watching:
         raise ValueError("--preview cannot be combined with --keep-watching.")
     if getattr(args, "keep_watching", False) and args.interval <= 0:
         raise ValueError("Watch interval must be positive.")
-    if action == "refresh_bundle_identity":
-        refreshed, destination = _refresh_bundle_identity(args.bundle)
-        print(f"Refreshed {refreshed.mlff_train_bundle_id} at {destination}")
-        return 0
     manager = JobManager(args.bundle_write_root)
     if action == "abandon":
         return _abandon_cli(args, manager)
@@ -797,7 +638,7 @@ def job_cli(args: argparse.Namespace) -> int:
                     ):
                         print(f"  {path}")
     if getattr(args, "keep_watching", False):
-        manager.watch(
+        records = manager.watch(
             args.interval,
             **filters,
             keep_remote_files=getattr(args, "keep_remote_files", False),
