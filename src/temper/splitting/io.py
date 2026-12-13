@@ -14,7 +14,7 @@ from ase import Atoms
 from ase.io import read, write
 
 from temper.schemas.split import SplitGroup
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.schemas.train_unit import TrainingUnit
 from temper.utils.file_hashing import cache_dataset_hashes
 from temper.utils.defaults import (

@@ -33,7 +33,7 @@ from temper.utils.defaults import (
     DEFAULT_METADATA_FILE,
 )
 from temper.schemas.entropy import EntropyProfile
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 
 _SPLIT_ID_NAMESPACE = UUID("c04a0d94-c7f1-5ef4-b45e-1f9de274c99d")
 
@@ -250,11 +250,11 @@ class TrainValSplitTrajectory(MSONableModel):
             training sizes. Each is the size of a nested training
             prefix.
         selected_frames
-        (tuple[temper.schemas.frame_refrence.FrameReference, ...]):
+        (tuple[temper.schemas.frame_reference.FrameReference, ...]):
         Ordered selected-frame tuple;
             the first ``s`` frames form the training set of size ``s``.
         additional_trainval_frames
-        (tuple[temper.schemas.frame_refrence.FrameReference, ...]):
+        (tuple[temper.schemas.frame_reference.FrameReference, ...]):
         Additional frames in
             the original train+val dataset but not selected in
             ``selected_frames``. Will go into the validation set. Empty

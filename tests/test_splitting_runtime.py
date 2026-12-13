@@ -13,7 +13,7 @@ from ase.io import write
 
 from temper.schemas.group import GroupedDomain
 from temper.schemas.info import InfoEntry
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.splitting import selectors
 from temper.splitting.quests_adapter import (
     QuestsAdapterConfig,

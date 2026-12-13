@@ -21,7 +21,7 @@ from temper.schemas.split import (
     TrainValSplitTrajectory,
 )
 from temper.schemas.entropy import EntropyProfilePoint, EntropyProfile
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.schemas.train_unit import TrainingUnit
 from atoms_helpers import (
     check_atoms_has_stress,

@@ -17,7 +17,7 @@ from ase import Atoms
 
 from temper.schemas.split import SplitGroup, TrainValSplitTrajectory
 from temper.schemas.group import GroupedDomain
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.utils.defaults import DEFAULT_TEST_RATIO
 
 from temper.splitting.io import (

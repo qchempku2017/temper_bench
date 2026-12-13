@@ -10,7 +10,7 @@ from ase.io import read, write
 from conftest import make_frame
 from temper.schemas.split import SplitGroup, TrainValSplitTrajectory
 from temper.schemas.entropy import EntropyProfilePoint, EntropyProfile
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.utils.file_hashing import file_sha256
 from temper.splitting.io import (
     FrameReferenceResolver,

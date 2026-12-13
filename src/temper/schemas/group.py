@@ -11,7 +11,7 @@ from typing import Dict, List
 from pydantic import field_validator, model_validator
 
 from temper.utils.defaults import DEFAULT_METADATA_FILE
-from temper.schemas.frame_refrence import FrameReference
+from temper.schemas.frame_reference import FrameReference
 from temper.schemas.base import MSONableModel
 from temper.schemas.info import InfoEntry, load_info_entries_from_datadir
 
