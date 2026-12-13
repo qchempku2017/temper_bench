@@ -47,3 +47,53 @@ def test_environment_copy_does_not_follow_symbolic_links(
     assert (destination / "external").is_symlink()
     assert os.readlink(destination / "external") == str(outside)
     assert os.readlink(destination / "dangling") == "missing"
+
+
+def test_environment_copy_applies_directory_metadata_bottom_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply directory permissions bottom-up so read-only dirs do not fail."""
+    import shutil
+
+    source = tmp_path / "source"
+    nested = source / "parent" / "child"
+    nested.mkdir(parents=True)
+    (nested / "item.txt").write_text("payload", encoding="utf-8")
+
+    stat_order: list[Path] = []
+    real_copystat = shutil.copystat
+
+    def record_copystat(src: Path, dst: Path, *args, **kwargs) -> None:
+        stat_order.append(Path(src))
+        real_copystat(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copystat", record_copystat)
+    destination = tmp_path / "destination"
+    assert copy_environment(source, destination, workers=2) == 1
+    assert stat_order.index(nested) < stat_order.index(source / "parent")
+    assert stat_order.index(source / "parent") < stat_order.index(source)
+
+
+def test_environment_copy_cancels_queued_work_on_worker_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop executing queued file copies promptly after a worker fails."""
+    import shutil
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(20):
+        (source / f"file_{index:02d}.txt").write_text("x", encoding="utf-8")
+
+    attempted = 0
+
+    def failing_copy2(src: Path, dst: Path, *args, **kwargs) -> None:
+        nonlocal attempted
+        del src, dst, args, kwargs
+        attempted += 1
+        raise OSError("simulated disk error")
+
+    monkeypatch.setattr(shutil, "copy2", failing_copy2)
+    with pytest.raises(OSError, match="simulated disk error"):
+        copy_environment(source, tmp_path / "destination", workers=1)
+    assert attempted < 20

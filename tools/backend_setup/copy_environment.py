@@ -9,10 +9,12 @@ embedded environment paths or validate GPU execution.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import shutil
+import threading
 
 
 def copy_environment(
@@ -50,6 +52,8 @@ def copy_environment(
     FileExistsError
         If destination already exists; existing installations are never
         merged or overwritten.
+    NotADirectoryError
+        If source exists but is not a directory.
     OSError
         If source cannot be traversed or a copy fails. A partial destination
         remains for diagnosis and must not be activated as a complete
@@ -68,6 +72,19 @@ def copy_environment(
     entries: list[Path] = []
 
     def traversal_error(error: OSError) -> None:
+        """Re-raise any directory traversal error encountered by ``os.walk``.
+
+        Parameters
+        ----------
+        error : OSError
+            Operating-system error raised while reading a source directory.
+
+        Raises
+        ------
+        OSError
+            Always re-raises ``error`` so partial or unreadable source trees
+            are never silently skipped.
+        """
         raise error
 
     for parent, names, files in os.walk(
@@ -84,29 +101,142 @@ def copy_environment(
         entries.extend(parent_path / name for name in files)
 
     def make_directory(path: Path) -> None:
+        """Create the corresponding destination directory for a source directory.
+
+        Parameters
+        ----------
+        path : Path
+            Directory inside ``source`` whose relative path is created under
+            ``destination``.
+
+        Raises
+        ------
+        OSError
+            If the destination directory cannot be created.
+        """
         (destination / path.relative_to(source)).mkdir(
             parents=True, exist_ok=True
         )
 
     def copy_entry(path: Path) -> None:
+        """Copy a single file or symbolic link into ``destination`` without following symlinks.
+
+        Parameters
+        ----------
+        path : Path
+            Regular file or symbolic link inside ``source``.
+
+        Raises
+        ------
+        OSError
+            If copying the file or recreating the symbolic link fails.
+        """
         shutil.copy2(
             path, destination / path.relative_to(source), follow_symlinks=False
         )
 
     def copy_directory_metadata(path: Path) -> None:
+        """Copy permissions and timestamps from a source directory to its destination counterpart.
+
+        Parameters
+        ----------
+        path : Path
+            Directory inside ``source``.
+
+        Raises
+        ------
+        OSError
+            If directory status metadata cannot be applied.
+        """
         shutil.copystat(path, destination / path.relative_to(source))
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        for _ in executor.map(make_directory, directories):
-            pass
-        for index, _ in enumerate(executor.map(copy_entry, entries), 1):
-            if index % 1000 == 0:
-                print(
-                    f"Copied {index}/{len(entries)} files and links",
-                    flush=True,
-                )
-        for _ in executor.map(copy_directory_metadata, directories):
-            pass
+    def run_batch(
+        executor: ThreadPoolExecutor,
+        operation: Callable[[Path], None],
+        items: list[Path],
+        *,
+        report_progress: bool = False,
+    ) -> None:
+        """Execute ``operation`` over ``items`` and fail fast on the first error.
+
+        Parameters
+        ----------
+        executor : ThreadPoolExecutor
+            Active thread pool used to submit work items.
+        operation : Callable[[Path], None]
+            Per-path worker function.
+        items : list[Path]
+            Source paths to process concurrently.
+        report_progress : bool, default False
+            Whether to print progress every 1000 completed items.
+
+        Raises
+        ------
+        BaseException
+            Re-raises the first worker exception so callers can cancel
+            queued futures immediately.
+        """
+        failed = threading.Event()
+
+        def guarded(item: Path) -> None:
+            """Run ``operation`` unless another worker has already failed.
+
+            Parameters
+            ----------
+            item : Path
+                Source path passed to ``operation``.
+
+            Raises
+            ------
+            BaseException
+                Re-raises any error from ``operation`` after signaling other
+                workers to stop.
+            """
+            if failed.is_set():
+                return
+            try:
+                operation(item)
+            except BaseException:
+                failed.set()
+                raise
+
+        pending = set()
+        for item in items:
+            if failed.is_set():
+                break
+            pending.add(executor.submit(guarded, item))
+        completed = 0
+        try:
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_EXCEPTION)
+                for future in done:
+                    future.result()
+                    completed += 1
+                    if report_progress and completed % 1000 == 0:
+                        print(
+                            f"Copied {completed}/{len(items)} files and links",
+                            flush=True,
+                        )
+        except BaseException:
+            failed.set()
+            for future in pending:
+                future.cancel()
+            raise
+
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        run_batch(executor, make_directory, directories)
+        run_batch(executor, copy_entry, entries, report_progress=True)
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+    # Apply directory permissions and timestamps bottom-up after all children
+    # are written so read-only directories never block updates to descendants.
+    for directory in reversed(directories):
+        copy_directory_metadata(directory)
     return len(entries)
 
 
