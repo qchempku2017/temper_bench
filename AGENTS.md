@@ -66,7 +66,7 @@ specificity when updating APIs.
   do not proceed to destructive cleanup after unsuccessful verification.
   Missing or changed original labels must produce a clear analysis error.
 
-## Construction, validation, and explicit refresh
+## Construction and dataset integrity
 
 - Establish required derived metadata during ordinary construction or
   validation, before finalizing identity. Avoid requiring callers to construct
@@ -78,10 +78,15 @@ specificity when updating APIs.
   inspection without original local files. verify_files=False preserves recorded
   hashes and identities without reading datasets; it does not establish that
   the files are suitable for execution.
-- Deliberately accepting changed input bytes is an explicit refresh operation.
-  A function that returns a refreshed copy must say so in its name and document
-  identity recalculation and preservation of the original object. Ordinary
-  construction should not require that refresh operation.
+- Treat exported training, validation and test files as immutable, including
+  their labels and frame order. If a required file is missing or differs from
+  its recorded checksum, identify the file and stop. Never replace the saved
+  checksum or identity to accept an edit. Verify execution copies against
+  the same recorded checksums on the execution host.
+- To change data, correct the original domain files and repeat grouping,
+  splitting, bundle creation, training and evaluation for that domain.
+  For model or training parameter changes, reuse the unchanged training
+  unit and create a new specification and bundle. Preserve earlier attempts.
 - Reuse expensive file hashes within one clearly bounded operation when files
   are unchanged. Do not treat file size or modification time as proof of equal
   bytes, or retain a stale cache across independent operations.
@@ -251,9 +256,8 @@ cannot train or evaluate an unpackaged bundle.
   resolve_path_in_bundle, load_bundle_from_manifest, and
   load_results_from_manifest. Add locality when it resolves a real ambiguity,
   as in resolve_local_dataset_path.
-- Make copying and mutation semantics clear in names. For example,
-  copy_with_refreshed_dataset_hashes returns a new object; a plain refresh name
-  could misleadingly suggest an in-place operation.
+- Make copying and mutation semantics clear in names. Explain which
+  objects are left unchanged and which files a method writes.
 - Name files after what they actually contain. Use manifest_io for manifest
   access and download_utils for download-related operations; avoid vague or
   obsolete terms such as report or collection when they obscure the role.
