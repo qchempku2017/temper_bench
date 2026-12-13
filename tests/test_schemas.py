@@ -97,6 +97,7 @@ def test_json_models_round_trip_without_data_loss(tmp_path: Path) -> None:
         ),
     )
     split = SplitGroup(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",
@@ -351,6 +352,7 @@ def test_split_schemas_provide_nested_sets_and_reject_invalid_partitions(
     assert trajectory.get_train_set(1) == refs[:2]
     assert trajectory.get_val_set(1) == refs[2:3]
     valid = SplitGroup(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",
@@ -371,6 +373,7 @@ def test_split_schemas_provide_nested_sets_and_reject_invalid_partitions(
         )
     with pytest.raises(ValidationError, match="test_set size"):
         SplitGroup(
+            required_metric_names=(),
             domain="domain",
             grouping_strategy="all",
             group_name="all",
@@ -425,6 +428,7 @@ def test_split_identity_is_deterministic_and_tracks_split_provenance(
         additional_trainval_frames=[],
     )
     split = SplitGroup(
+        required_metric_names=(),
         domain="domain",
         grouping_strategy="all",
         group_name="all",

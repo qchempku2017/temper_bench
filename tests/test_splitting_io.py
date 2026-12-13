@@ -32,6 +32,7 @@ def _refs() -> list[FrameReference]:
 def _split_group() -> SplitGroup:
     refs = _refs()
     return SplitGroup(
+        required_metric_names=(),
         domain="demo",
         grouping_strategy="all",
         group_name="main",
@@ -72,6 +73,7 @@ def _other_split_group() -> SplitGroup:
         for index in range(10)
     ]
     return SplitGroup(
+        required_metric_names=(),
         domain="demo",
         grouping_strategy="all",
         group_name="other",

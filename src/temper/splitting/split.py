@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List, Tuple, Dict
 
 import numpy as np
 
 from ase import Atoms
 
-from temper.schemas.split import SplitGroup, TrainValSplitTrajectory
+from temper.schemas.split import (
+    SplitConfig,
+    SplitGroup,
+    TrainValSplitTrajectory,
+)
 from temper.schemas.group import GroupedDomain
 from temper.schemas.frame_reference import FrameReference
 from temper.utils.defaults import DEFAULT_TEST_RATIO
@@ -29,43 +32,38 @@ from temper.splitting.quests_adapter import (
     QuestsDescriptorsStorage,
     QuestsAdapter,
 )
-from temper.schemas.split import SplitConfig
 from temper.logging import format_elapsed, progress_task
 
 logger = logging.getLogger(__name__)
 
 
 def partition_trainval_test(
-    pool: List[FrameReference],
+    pool: list[FrameReference],
     seed: int,
     test_ratio: float = DEFAULT_TEST_RATIO,
-) -> Tuple[List[FrameReference], List[FrameReference], List[int], List[int]]:
+) -> tuple[list[FrameReference], list[FrameReference], list[int], list[int]]:
     """Perform the initial seeded train+validation vs test partition.
 
     The partition into (train+validation, test) is always performed at
-    random for every splitting method. Exactly one of ``test_ratio`` or
-    ``test_size`` must be provided.
+    random for every splitting method.
 
-    Rounding: when ``test_ratio`` is used, the test size is computed as
-    ``round(len(pool) * test_ratio)`` using Python's built-in ``round``
-    (banker's rounding, half-to-even).
+    Rounding: the test size is computed as ``round(len(pool) * test_ratio)``
+    using Python's built-in ``round`` (banker's rounding, half-to-even).
 
     Parameters
     ----------
-    pool : List[FrameReference]
-        The complete frame pool of the group (typically the
-        deterministic output of :func:`flatten_frames`).
+    pool : list[FrameReference]
+        The complete frame pool of the group.
     seed : int
         Random seed for the partition. The partition is reproducible for
         a given ``pool`` order and ``seed``.
     test_ratio : float, optional
         Requested ratio of the test set to the total pool. Defaults to
-        "DEFAULT_TEST_RATIO".
+        ``DEFAULT_TEST_RATIO``.
 
     Returns
     -------
-    tuple[list[FrameReference], list[FrameReference], list[int],
-    list[int]]
+    tuple[list[FrameReference], list[FrameReference], list[int], list[int]]
         ``(trainval_pool, test_set, train_positions, test_positions)``.
         The positions are the indices of the references in the original
         ``pool``,
@@ -80,9 +78,9 @@ def partition_trainval_test(
     Raises
     ------
     ValueError
-        If neither nor both of ``test_ratio``/``test_size`` are
-        provided, if the resulting test size is outside ``[1, len(pool)
-        - 1]``, or if the pool contains duplicate frames.
+        If ``test_ratio`` is not in ``(0, 1)``, if the resulting test size
+        is outside ``[1, len(pool) - 1]``, or if the pool contains
+        duplicate frames.
     """
 
     n_total = len(pool)
@@ -133,34 +131,35 @@ def partition_trainval_test(
 def split_grouped_domain(
     grouped_domain: GroupedDomain,
     config: SplitConfig | None = None,
-) -> List[SplitGroup]:
+) -> list[SplitGroup]:
     """Split groups in a grouped domain into train/validation/test sets.
 
-    Results are reported as `SplitGroup` objects.
+    Results are reported as :class:`SplitGroup` objects.
 
     Parameters
     ----------
     grouped_domain : GroupedDomain
         Grouped domain to split.
-    config : SplitConfig | None
+    config : SplitConfig | None, optional
         Configuration for the split. If not provided, will use all
-        default settings. See src.temper.splitting.split_config
-        ``SplitConfig`` for details.
+        default settings. See :class:`temper.schemas.split.SplitConfig`
+        for details.
 
     Returns
     -------
-    List[SplitGroup]
+    list[SplitGroup]
         List of split groups hosting train-val-test split records, each
-        corresponds to one group in the input grouped domain, and one
+        corresponding to one group in the input grouped domain and one
         independent repeated split.
 
     Raises
     ------
+    NotADirectoryError
+        If ``config.root_path`` does not exist or is not a directory.
+    FileNotFoundError
+        If a referenced source extxyz file does not exist.
     ValueError
-        If ``unified_seed`` is provided and either
-        ``trainval_test_split_seed`` or ``train_val_split_seed`` is
-        provided, if ``unified_seed`` is negative, if
-        ``trainval_test_split_seed`` is negative,
+        If frame loading, partition, or selection configuration is invalid.
     """
     config = config or SplitConfig()
     started_at = time.monotonic()
@@ -168,6 +167,7 @@ def split_grouped_domain(
     # Get pools of references in groups.
     group_pools = grouped_domain.load_frame_references_in_groups()
     total_frames = sum(len(pool) for pool in group_pools.values())
+    required_metric_names = grouped_domain.required_metric_names
     total_jobs = len(group_pools) * config.split_repeats
     logger.info(
         "Splitting domain %r with strategy %r: %d group(s), %d frame(s), "
@@ -184,7 +184,7 @@ def split_grouped_domain(
     # For resolver to be reusable, root_path must have been expanded and
     # resolved
     # to match the stored root_path in resolver.
-    group_frames: Dict[str, List[Atoms]] = {}
+    group_frames: dict[str, list[Atoms]] = {}
     resolver = FrameReferenceResolver(config.root_path)
     with progress_task(
         logger,
@@ -208,12 +208,9 @@ def split_grouped_domain(
             )
 
     # Compute descriptor for each pool.
-    group_descriptors: Dict[str, QuestsDescriptorsStorage] = {}
+    group_descriptors: dict[str, QuestsDescriptorsStorage] = {}
     adapter = QuestsAdapter(config.quests_adapter_config)
-    if hasattr(adapter, "resolve_device"):
-        resolved_device = adapter.resolve_device()
-    else:
-        resolved_device = config.quests_adapter_config.device
+    resolved_device = adapter.resolve_device()
     backend_notes = []
     if resolved_device == "gpu":
         if config.quests_adapter_config.gpu_device:
@@ -253,21 +250,19 @@ def split_grouped_domain(
 
     # Determine extra_tests. Pre-specified tests over-write automatic
     # determination.
-    group_extra_tests: Dict[str, List[str]] = {}
+    group_extra_tests: dict[str, list[str]] = {}
     if grouped_domain.specify_cross_tests is not None:
-        group_extra_tests = grouped_domain.specify_cross_tests
-        # Deduplicate.
-        for group_name in group_extra_tests:
-            group_extra_tests[group_name] = list(
-                set(group_extra_tests[group_name]) - {group_name}
+        for group_name, targets in grouped_domain.specify_cross_tests.items():
+            group_extra_tests[group_name] = sorted(
+                set(targets) - {group_name}
             )
     else:
         # Add extra cross tests only if requested.
         if grouped_domain.add_extra_cross_tests:
-            all_group_names = set(grouped_domain.groups.keys())
+            all_group_names = sorted(grouped_domain.groups.keys())
             for group_name in all_group_names:
-                other_group_names = all_group_names - {group_name}
-                group_extra_tests[group_name] = list(other_group_names)
+                other_group_names = sorted(set(all_group_names) - {group_name})
+                group_extra_tests[group_name] = other_group_names
 
     # Determine selector class.
     selector_cls = selector_class_factory(
@@ -289,7 +284,7 @@ def split_grouped_domain(
                         f"{repeat_id + 1}/{config.split_repeats}"
                     )
                 )
-                trainval_pool, test_set, trainval_positions, test_positions = (
+                trainval_pool, test_set, trainval_positions, _ = (
                     partition_trainval_test(
                         pool,
                         seed=config.trainval_test_split_seeds[repeat_id],
@@ -324,6 +319,7 @@ def split_grouped_domain(
                 )
                 split_group = SplitGroup(
                     domain=grouped_domain.domain,
+                    required_metric_names=required_metric_names,
                     grouping_strategy=grouped_domain.grouping_strategy,
                     group_name=group_name,
                     test_set=tuple(test_set),
