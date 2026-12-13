@@ -42,19 +42,89 @@ logger = logging.getLogger(__name__)
 
 
 class _Backend(Protocol):
-    def upload(self) -> None: ...
-    def submit(self) -> None: ...
-    def status(self) -> ComputationStatus: ...
-    def recover(self, job_id: str | None = None) -> bool: ...
-    def collect(self) -> dict[str, str]: ...
-    def cleanup(self) -> None: ...
-    def cancel(self) -> None: ...
-    def close(self) -> None: ...
+    """Protocol for local and remote attempt execution backends."""
+
+    def upload(self) -> None:
+        """Prepare or upload attempt inputs and wrapper scripts."""
+        ...
+
+    def submit(self) -> None:
+        """Launch the calculation once without automatic retry."""
+        ...
+
+    def status(self) -> ComputationStatus:
+        """Query the current computation state on the execution backend.
+
+        Returns
+        -------
+        ComputationStatus
+            Observed computation status.
+        """
+        ...
+
+    def recover(self, job_id: str | None = None) -> bool:
+        """Reconcile an uncertain submission with existing backend evidence.
+
+        Parameters
+        ----------
+        job_id : str or None, optional
+            Explicit remote job identifier verified by the caller.
+
+        Returns
+        -------
+        bool
+            True if a confirmed job identifier or receipt is present.
+        """
+        ...
+
+    def collect(self) -> dict[str, str]:
+        """Collect retained outputs and return their SHA-256 digests.
+
+        Returns
+        -------
+        dict[str, str]
+            Mapping of bundle-relative output paths to SHA-256 hex digests.
+        """
+        ...
+
+    def cleanup(self) -> None:
+        """Remove temporary or remote attempt files after verified collection."""
+        ...
+
+    def cancel(self) -> None:
+        """Request cancellation of the active calculation."""
+        ...
+
+    def close(self) -> None:
+        """Release any open transport or client connections."""
+        ...
 
 
 def _backend(
     record: JobRecord, root: Path, checkpoint: Callable[[], None]
 ) -> _Backend:
+    """Instantiate the execution backend matching ``record.resource["backend"]``.
+
+    Parameters
+    ----------
+    record : JobRecord
+        Persisted attempt record containing resource settings.
+    root : Path
+        Absolute local attempt directory.
+    checkpoint : Callable[[], None]
+        Callback persisting intermediate record updates.
+
+    Returns
+    -------
+    _Backend
+        Configured ``LocalBackend`` or ``DispatcherBackend`` instance.
+
+    Raises
+    ------
+    RuntimeError
+        If optional remote dependencies are not installed for an SSH or
+        Bohrium backend.
+    """
     if record.resource["backend"] == "Local":
         from temper.job_management.local import LocalBackend
 
@@ -78,8 +148,8 @@ class JobManager:
         ./bundles.
     backend_factory : Callable or None, optional
         Backend constructor, principally for offline tests. None selects
-        the pinned dpdispatcher integration. Construction must not
-        launch a job.
+        ``LocalBackend`` for local profiles or ``DispatcherBackend`` for
+        SSH and Bohrium profiles. Construction must not launch a job.
 
     Attributes
     ----------
@@ -100,8 +170,109 @@ class JobManager:
         self._factory = backend_factory or _backend
 
     @staticmethod
+    def _validate_bundle_for_submission(
+        bundle: MLFFTrainBundle,
+    ) -> MLFFTrainBundle:
+        """Expand user-home paths and revalidate a bundle before submission.
+
+        Parameters
+        ----------
+        bundle : MLFFTrainBundle
+            Candidate bundle to validate before packaging or cleaning
+            previous attempts.
+
+        Returns
+        -------
+        MLFFTrainBundle
+            Revalidated bundle with expanded and resolved local dataset
+            and pretrained artifact paths.
+
+        Raises
+        ------
+        ValueError
+            If bundle inputs or checksums fail validation.
+        """
+        # Rebuild nested objects to verify the saved identities before
+        # touching an earlier attempt. Path locations do not affect IDs.
+        checked = MLFFTrainBundle.model_validate(bundle.model_dump())
+        unit = checked.training_unit
+        unit.root_path = unit.root_path.expanduser().resolve()
+        for artifact in checked.mlff_spec.pretrained_model.artifacts.values():
+            artifact.path = artifact.path.expanduser().resolve()
+        return checked
+
+    def _retire_rejected_attempt(self, record: JobRecord) -> None:
+        """Clean up a rejected submission and mark it retired in the store.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Rejected attempt record whose staged files should be cleaned
+            before a new attempt is launched.
+
+        Raises
+        ------
+        Exception
+            If connecting to the backend or cleaning up staged files fails.
+        """
+        backend = self._connect(record)
+        try:
+            backend.cleanup()
+        finally:
+            backend.close()
+        record.collection_status = "verified"
+        record.cleanup_status = "completed"
+        record.error = None
+        self.store.save(record, "rejected_submission_retired")
+
+    @staticmethod
+    def _verify_collected_outputs(
+        root: Path,
+        bundle: MLFFTrainBundle,
+        downloaded_file_hashes: dict[str, str],
+        *,
+        successful: bool,
+    ) -> None:
+        """Verify downloaded result hashes and the results manifest.
+
+        Parameters
+        ----------
+        root : Path
+            Local attempt directory containing downloaded outputs.
+        bundle : MLFFTrainBundle
+            Packaged bundle describing expected evaluation outputs.
+        downloaded_file_hashes : dict[str, str]
+            Mapping of downloaded bundle-relative paths to SHA-256 digests.
+        successful : bool
+            Whether the calculation completed successfully.
+
+        Raises
+        ------
+        ValueError
+            If required outputs are missing, file hashes do not match, or
+            the ``results.json`` manifest fails verification.
+        OSError
+            If downloaded output files or ``results.json`` cannot be read.
+        """
+        required = required_result_files(bundle, successful=successful)
+        verify_results(root, downloaded_file_hashes, required)
+        verify_result_manifest(root / "results.json", successful=successful)
+
+    @staticmethod
     def _abandonment_reason(record: JobRecord) -> str | None:
-        """Explain unresolved history, excluding known active or ended jobs."""
+        """Explain unresolved history, excluding known active or ended jobs.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Saved attempt record to evaluate for abandonment eligibility.
+
+        Returns
+        -------
+        str or None
+            Human-readable explanation if the attempt is unresolved and
+            eligible for abandonment, or None otherwise.
+        """
         if (
             record.abandoned_at is not None
             or record.computation_status != "unknown"
@@ -131,7 +302,19 @@ class JobManager:
 
     @staticmethod
     def _abandonment_token(record: JobRecord) -> str:
-        """Identify changes in saved state relevant to abandonment."""
+        """Identify changes in saved state relevant to abandonment.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Saved attempt record whose decision-relevant state is hashed.
+
+        Returns
+        -------
+        str
+            Hexadecimal SHA-256 fingerprint of the record excluding
+            transient observation timestamps and error messages.
+        """
         data = record.model_dump(
             mode="json",
             exclude={"updated_at", "checked_at", "error", "observation"},
@@ -144,7 +327,19 @@ class JobManager:
 
     @staticmethod
     def _saved_remote_ids(value: JsonValue) -> set[str]:
-        """Find saved job IDs without exposing other connection settings."""
+        """Find saved job IDs without exposing other connection settings.
+
+        Parameters
+        ----------
+        value : JsonValue
+            Nested dispatcher state structure from a ``JobRecord``.
+
+        Returns
+        -------
+        set[str]
+            Nonempty string representations of ``job_id`` and ``jobId``
+            fields found anywhere in ``value``.
+        """
         result: set[str] = set()
         if isinstance(value, dict):
             for key, item in value.items():
@@ -372,7 +567,9 @@ class JobManager:
         """
         outcomes: list[SubmissionDecision] = []
         with store_lock(self.store.root):
-            records = self.store.records()
+            histories: dict[str, list[JobRecord]] = {}
+            for record in self.store.records():
+                histories.setdefault(record.bundle_id, []).append(record)
             seen: set[str] = set()
             for path in sorted(
                 self.store.root.glob("*/*/bundle__*/bundle.json")
@@ -387,7 +584,7 @@ class JobManager:
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    history = [r for r in records if r.bundle_id == identity]
+                    history = histories.get(identity, [])
                     latest = history[-1] if history else None
                     profile_name = (
                         str(latest.resource["name"])
@@ -427,7 +624,16 @@ class JobManager:
     def _observe_submission(
         self, record: JobRecord, *, preserve_files: bool = False,
     ) -> None:
-        """Read remote evidence without launching, collecting, or deleting."""
+        """Read remote evidence without launching, collecting, or deleting.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record to reconcile and refresh with backend status.
+        preserve_files : bool, default False
+            When True, avoid updating local status marker files while
+            saving observations.
+        """
         if record.abandoned_at is not None:
             return
         cloud_draft = (
@@ -509,7 +715,28 @@ class JobManager:
         preview: bool,
         retry_cancelled: bool,
     ) -> SubmissionDecision:
-        """Check every attempt and execute at most one launch for a bundle."""
+        """Check every attempt and execute at most one launch for a bundle.
+
+        Parameters
+        ----------
+        bundle : MLFFTrainBundle
+            Selected bundle to inspect, resume, retry, or submit.
+        history : list[JobRecord]
+            Saved attempt records belonging to ``bundle``.
+        resource : RemoteResource or None
+            Replacement or initial execution resource profile, if supplied.
+        preview : bool
+            When True, only observe and preview the decision without
+            creating, launching, or cleaning up attempts.
+        retry_cancelled : bool
+            When True, permit creating a new attempt after a confirmed
+            cancellation.
+
+        Returns
+        -------
+        SubmissionDecision
+            Previewed or executed submission decision for ``bundle``.
+        """
         identity = str(bundle.mlff_train_bundle_id)
         previous_latest = history[-1] if history else None
         history = [r for r in history if r.abandoned_at is None]
@@ -671,30 +898,28 @@ class JobManager:
             return decision
         decision.resource = profile.name
         decision.action = "retry" if previous_latest else "new"
-        decision.reason = (
-            "Collect and clean previous attempts, then create one new attempt."
-            if history else "Create a new attempt; abandoned history is retained."
-            if previous_latest else "Create the first attempt."
-        )
+        if history:
+            decision.reason = (
+                "Collect and clean previous attempts, then create one new"
+                " attempt."
+            )
+        elif previous_latest:
+            decision.reason = (
+                "Create a new attempt; abandoned history is retained."
+            )
+        else:
+            decision.reason = "Create the first attempt."
         # In preview mode, the new attempt is not created and no previous work is deleted.
         # Function exits with a decision.
         if preview:
             return decision
         # Check inputs before deleting any previous diagnostics or remote work.
-        MLFFTrainBundle.model_validate(bundle.model_dump())
+        bundle = self._validate_bundle_for_submission(bundle)
         for record in history:
             if record.cleanup_status == "completed":
                 continue
             if record.submission_status == "rejected":
-                backend = self._connect(record)
-                try:
-                    backend.cleanup()
-                finally:
-                    backend.close()
-                record.collection_status = "verified"
-                record.cleanup_status = "completed"
-                record.error = None
-                self.store.save(record, "rejected_submission_retired")
+                self._retire_rejected_attempt(record)
             else:
                 self._synchronize_one(record, False, False)
             if record.error or record.cleanup_status != "completed":
@@ -705,7 +930,7 @@ class JobManager:
                 )
                 return decision
         # Perform actual submission here.
-        attempt = self._submit(bundle, profile)
+        attempt = self._submit(bundle, profile, history)
         decision.attempt = attempt.attempt_folder_name
         decision.action = (
             "submitted"
@@ -891,24 +1116,43 @@ class JobManager:
             If packaging or persistence fails.
         """
         with store_lock(self.store.root):
-            return self._submit(bundle, resource)
+            bundle = self._validate_bundle_for_submission(bundle)
+            return self._submit(bundle, resource, self.store.records())
 
     def _submit(
-        self, bundle: MLFFTrainBundle, resource: RemoteResource
+        self,
+        bundle: MLFFTrainBundle,
+        resource: RemoteResource,
+        history: list[JobRecord],
     ) -> JobRecord:
-        bundle = MLFFTrainBundle.model_validate(bundle.model_dump())
-        if not bundle.training_unit.dataset_sha256:
-            raise ValueError(
-                "Dataset checksums missing: run job refresh_bundle_identity"
-                " before submission."
-            )
-        bundle.training_unit.root_path = (
-            bundle.training_unit.root_path.expanduser().resolve()
-        )
-        for artifact in bundle.mlff_spec.pretrained_model.artifacts.values():
-            artifact.path = artifact.path.expanduser().resolve()
+        """Package and launch a new attempt while the caller holds the store lock.
+
+        Parameters
+        ----------
+        bundle : MLFFTrainBundle
+            Validated bundle with dataset checksums.
+        resource : RemoteResource
+            Execution resource profile to resolve and freeze in the record.
+        history : list[JobRecord]
+            Attempts read under the current store lock, including all
+            records for this bundle. Each batch visits a bundle only once.
+
+        Returns
+        -------
+        JobRecord
+            Created attempt record after the initial launch pass.
+
+        Raises
+        ------
+        ValueError
+            If dataset checksums are missing, the bundle is blocked by
+            earlier attempts, the resource lacks an environment or image
+            for the MLFF family, or the shared bundle ID mismatches.
+        OSError
+            If writing the bundle or attempt submission folder fails.
+        """
         identity = str(bundle.mlff_train_bundle_id)
-        reason = self._blocked(identity, self.store.records())
+        reason = self._blocked(identity, history)
         if reason:
             raise ValueError(reason)
         effective = resource.model_copy(deep=True)
@@ -970,6 +1214,22 @@ class JobManager:
 
     @staticmethod
     def _blocked(identity: str, records: list[JobRecord]) -> str | None:
+        """Check whether non-abandoned history blocks a new attempt for ``identity``.
+
+        Parameters
+        ----------
+        identity : str
+            Full scientific bundle identifier.
+        records : list[JobRecord]
+            Saved attempt records to inspect.
+
+        Returns
+        -------
+        str or None
+            Blocking explanation if an earlier non-abandoned attempt
+            succeeded, is still active/uncertain, or has not completed
+            cleanup; otherwise None.
+        """
         previous = [
             record for record in records
             if record.bundle_id == identity and record.abandoned_at is None
@@ -996,6 +1256,20 @@ class JobManager:
     def _connect(
         self, record: JobRecord, *, update_markers: bool = True,
     ) -> _Backend:
+        """Create an execution backend bound to ``record`` and its attempt path.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record to connect.
+        update_markers : bool, default True
+            Whether backend checkpoints should update status marker files.
+
+        Returns
+        -------
+        _Backend
+            Connected backend instance.
+        """
         return self._factory(
             record,
             self.store.path(record),
@@ -1005,6 +1279,20 @@ class JobManager:
         )
 
     def _launch(self, record: JobRecord, bundle: MLFFTrainBundle) -> None:
+        """Upload inputs if needed, remove remote input copies, and submit once.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record to upload and submit.
+        bundle : MLFFTrainBundle
+            Packaged bundle with file mappings for input hash verification.
+
+        Raises
+        ------
+        ValueError
+            If ``record`` has already been marked abandoned.
+        """
         if record.abandoned_at is not None:
             raise ValueError("An abandoned attempt cannot be launched.")
         backend = None
@@ -1043,8 +1331,15 @@ class JobManager:
     def _remove_copies(
         self, record: JobRecord, bundle: MLFFTrainBundle
     ) -> None:
-        """Remove copied datasets/models and upload archives, retaining
-        scripts/configs."""
+        """Remove copied datasets/models and upload archives, retaining scripts/configs.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record whose local staging directory is cleaned.
+        bundle : MLFFTrainBundle
+            Packaged bundle identifying copied dataset and model files.
+        """
         if record.abandoned_at is not None:
             return
         root = self.store.path(record)
@@ -1063,6 +1358,18 @@ class JobManager:
         self, record: JobRecord, error: Exception, *,
         update_markers: bool = True,
     ) -> None:
+        """Record a sanitized operational error on ``record`` and persist it.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record on which the operation failed.
+        error : Exception
+            Caught exception; only its class name is persisted to avoid
+            leaking credentials or signed URLs.
+        update_markers : bool, default True
+            Whether saving the record should also repair status markers.
+        """
         # Backend exceptions may contain credentials or signed download
         # URLs.
         record.error = (
@@ -1107,6 +1414,15 @@ class JobManager:
             other attempts. Abandoned attempts remain in the returned history
             but are not queried, changed, or cleaned up.
 
+        Raises
+        ------
+        BlockingIOError
+            If another process holds the store lock.
+        ValueError
+            If saved job history or referenced bundles are invalid.
+        OSError
+            If the store or its lock cannot be accessed.
+
         Notes
         -----
         Each attempt retains bundle.json for later result loading.
@@ -1137,9 +1453,18 @@ class JobManager:
     def _synchronize_one(
         self, record: JobRecord, refresh_only: bool, download_only: bool
     ) -> None:
-        """Synchronize one attempt.
+        """Synchronize status, cancellation, collection, and cleanup for one attempt.
 
-        Refresh the record content with current status.
+        Parameters
+        ----------
+        record : JobRecord
+            Attempt record to refresh, collect, or clean up.
+        refresh_only : bool
+            When True, query and persist computation status without
+            cancelling, downloading results, or cleaning up.
+        download_only : bool
+            When True, collect and verify results for terminal jobs
+            without running backend cleanup.
         """
         if record.abandoned_at is not None:
             return
@@ -1190,6 +1515,8 @@ class JobManager:
                 return
             root = self.store.path(record)
             bundle = load_bundle(record, root, require_packaged=True)
+            successful = record.computation_status == "completed"
+            verified_in_this_call = False
             if record.collection_status != "verified":
                 record.downloaded_file_hashes = backend.collect()
                 if "results.json" not in record.downloaded_file_hashes:
@@ -1199,28 +1526,24 @@ class JobManager:
                     )
                     self.store.save(record, "operation_failed")
                     return
-                required = required_result_files(
+                self._verify_collected_outputs(
+                    root,
                     bundle,
-                    successful=record.computation_status == "completed",
+                    record.downloaded_file_hashes,
+                    successful=successful,
                 )
-                verify_results(root, record.downloaded_file_hashes, required)
-                verify_result_manifest(
-                    root / "results.json",
-                    successful=record.computation_status == "completed",
-                )
+                verified_in_this_call = True
                 record.collection_status = "verified"
                 record.error = None
                 self.store.save(record, "collected_and_verified")
             if not download_only:
-                required = required_result_files(
-                    bundle,
-                    successful=record.computation_status == "completed",
-                )
-                verify_results(root, record.downloaded_file_hashes, required)
-                verify_result_manifest(
-                    root / "results.json",
-                    successful=record.computation_status == "completed",
-                )
+                if not verified_in_this_call:
+                    self._verify_collected_outputs(
+                        root,
+                        bundle,
+                        record.downloaded_file_hashes,
+                        successful=successful,
+                    )
                 backend.cleanup()
                 record.cleanup_status = "completed"
                 record.error = None
@@ -1255,19 +1578,32 @@ class JobManager:
         list[JobRecord]
             Matching attempts in chronological order, without remote
             queries.
+
+        Raises
+        ------
+        ValueError
+            If saved job history or a referenced bundle is invalid.
+        OSError
+            If saved job history or a referenced bundle cannot be read.
         """
-        return [
-            r
-            for r in self.store.records()
-            if (bundle_id is None or r.bundle_id == bundle_id)
-            and (resource is None or r.resource["name"] == resource)
-            and (
-                domain is None
-                or load_bundle(r, self.store.path(r)).training_unit.domain
-                == domain
-            )
-            and (not failed or r.computation_status == "failed")
-        ]
+        domains: dict[str, str] = {}
+        result: list[JobRecord] = []
+        for r in self.store.records():
+            if bundle_id is not None and r.bundle_id != bundle_id:
+                continue
+            if resource is not None and r.resource["name"] != resource:
+                continue
+            if failed and r.computation_status != "failed":
+                continue
+            if domain is not None:
+                if r.bundle_id not in domains:
+                    domains[r.bundle_id] = load_bundle(
+                        r, self.store.path(r)
+                    ).training_unit.domain
+                if domains[r.bundle_id] != domain:
+                    continue
+            result.append(r)
+        return result
 
     @cache_dataset_hashes()
     def resubmit(
@@ -1309,6 +1645,15 @@ class JobManager:
             Abandoned attempts are excluded from retry selection and do not
             prevent another attempt; their saved records remain unchanged.
 
+        Raises
+        ------
+        BlockingIOError
+            If another process holds the store lock.
+        ValueError
+            If saved job history or referenced bundles are invalid.
+        OSError
+            If the store or its lock cannot be accessed.
+
         Notes
         -----
         Selection, cleanup, and creation run under the job-store lock. A
@@ -1318,38 +1663,24 @@ class JobManager:
         a failed calculation.
         """
         with store_lock(self.store.root):
-            all_records = [
-                record for record in self.store.records()
-                if record.abandoned_at is None
-            ]
-            selected = [
-                record for record in self.list_attempts(
-                    bundle_id=bundle_id, resource=resource, domain=domain
-                )
-                if record.abandoned_at is None
-            ]
-            latest = {record.bundle_id: record for record in selected}
-            latest_all = {record.bundle_id: record for record in all_records}
+            histories: dict[str, list[JobRecord]] = {}
+            for record in self.list_attempts(bundle_id=bundle_id, domain=domain):
+                if record.abandoned_at is None:
+                    histories.setdefault(record.bundle_id, []).append(record)
             outcomes = []
-            for identity, record in latest.items():
+            for identity, history in histories.items():
+                record = next(
+                    (r for r in reversed(history)
+                     if resource is None or r.resource["name"] == resource),
+                    None,
+                )
+                if record is None:
+                    continue
                 rejected = record.submission_status == "rejected"
                 reason = self._blocked(
-                    identity,
-                    [
-                        r
-                        for r in all_records
-                        if not (
-                            rejected
-                            and r.attempt_folder_name
-                            == record.attempt_folder_name
-                            and r.bundle_id == identity
-                        )
-                    ],
+                    identity, [r for r in history if r is not record] if rejected else history
                 )
-                if (
-                    latest_all[identity].attempt_folder_name
-                    != record.attempt_folder_name
-                ):
+                if history[-1] is not record:
                     reason = (
                         "A newer attempt does not match the selected filters."
                     )
@@ -1373,23 +1704,16 @@ class JobManager:
                     )
                     continue
                 try:
-                    bundle = load_bundle(
-                        record, self.store.path(record), verify_files=True
+                    bundle = self._validate_bundle_for_submission(
+                        load_bundle(record, self.store.path(record))
                     )
                     profile = (
                         replacement_resource
                         or RemoteResource.model_validate(record.resource)
                     )
                     if rejected and record.cleanup_status != "completed":
-                        backend = self._connect(record)
-                        try:
-                            backend.cleanup()
-                        finally:
-                            backend.close()
-                        record.collection_status = "verified"
-                        record.cleanup_status = "completed"
-                        self.store.save(record, "rejected_submission_retired")
-                    attempt = self._submit(bundle, profile)
+                        self._retire_rejected_attempt(record)
+                    attempt = self._submit(bundle, profile, history)
                     outcomes.append(
                         {
                             "bundle_id": identity,
@@ -1397,7 +1721,6 @@ class JobManager:
                             "attempt": attempt.attempt_folder_name,
                         }
                     )
-                    all_records.append(attempt)
                 except Exception as error:
                     self._error(record, error)
                     outcomes.append(

@@ -22,7 +22,7 @@ from temper.job_management.input_utils import (
 from temper.job_management.manager import JobManager
 from temper.job_management.paths import normalize_bundle_root
 from temper.utils.file_writing import store_lock
-from temper.job_management.records import JobRecord
+from temper.job_management.schemas.records import JobRecord
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.mlff.pipeline.runner import create_result_manifest
 from copy import deepcopy
@@ -148,6 +148,7 @@ class FakeBackend:
                 for entry in result.evaluation_manifests:
                     entry.status = "completed"
                     entry.prediction_sha256 = manifest[entry.prediction_path]
+                    entry.wall_time_seconds = 0.5
                 result.status = "completed"
                 if self.bundle.unit_type == "finetune":
                     result.training_status = "completed"
@@ -1781,6 +1782,85 @@ def _save_unsubmitted_bundle(
     path.parent.mkdir(parents=True, exist_ok=True)
     bundle.to_json_file(path)
     return path
+
+
+def test_batch_submission_reads_history_once(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read the attempt records once per batch, including on the next call.
+
+    Parameters
+    ----------
+    managed : tuple[JobManager, dict[str, object]]
+        Job manager with a simulated scheduler.
+    source_bundle : MLFFTrainBundle
+        Original bundle whose repeats use the same files.
+    resource : RemoteResource
+        Profile for the first submission.
+    monkeypatch : pytest.MonkeyPatch
+        Counts reads of the local attempt history.
+    """
+    manager, control = managed
+    for repeat in range(3):
+        unit = source_bundle.training_unit.model_copy(update={"repeat_id": repeat})
+        _save_unsubmitted_bundle(manager, MLFFTrainBundle(
+            training_unit=unit, mlff_spec=source_bundle.mlff_spec,
+        ))
+    read_records = manager.store.records
+    sizes: list[int] = []
+
+    def count_records() -> list[JobRecord]:
+        """Return the saved attempts and record how many were read."""
+        records = read_records()
+        sizes.append(len(records))
+        return records
+
+    monkeypatch.setattr(manager.store, "records", count_records)
+    assert [d.action for d in manager.submit_bundles(resource=resource)] == ["submitted"] * 3
+    assert [d.action for d in manager.submit_bundles()] == ["monitor"] * 3
+    assert sizes == [0, 3]
+    assert control["submits"] == 3
+
+
+def test_changed_split_cannot_be_saved_packaged_or_submitted(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+) -> None:
+    """Reject an edited file even when the caller loaded metadata only.
+
+    Parameters
+    ----------
+    managed : tuple[JobManager, dict[str, object]]
+        Manager and simulated scheduler counters.
+    source_bundle : MLFFTrainBundle
+        Previously verified fine-tuning experiment.
+    resource : RemoteResource
+        Profile for the attempted submission.
+    """
+    manager, control = managed
+    path = _save_unsubmitted_bundle(manager, source_bundle)
+    before = path.read_bytes()
+    unit = source_bundle.training_unit
+    assert unit.train_set is not None
+    train = unit.resolve_local_dataset_path(unit.train_set)
+    train.write_bytes(train.read_bytes() + b"\n")
+    metadata = MLFFTrainBundle.from_json_file(path, context={"verify_files": False})
+    with pytest.raises(ValueError, match=train.name):
+        MLFFTrainBundle.from_json_file(path)
+    with pytest.raises(ValueError, match=train.name):
+        metadata.to_json_file(path)
+    with pytest.raises(ValueError, match=train.name):
+        metadata.write_submit_folder(path.parent / "new_run")
+    with pytest.raises(ValueError, match=train.name):
+        manager.submit(metadata, resource)
+    assert path.read_bytes() == before
+    assert not (path.parent / "new_run").exists()
+    assert control["uploads"] == 0
+    assert manager.list_attempts() == []
 
 
 def test_submit_bundles_first_submission_and_repeat(
