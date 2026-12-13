@@ -21,6 +21,7 @@ from temper.job_management.input_utils import (
     get_dataset_and_model_hashes,
     load_bundle,
 )
+from temper.job_management.resources import render_job_script
 from temper.job_management.schemas.records import ComputationStatus, JobRecord
 from temper.job_management.schemas.resources import RemoteResource
 from temper.utils.file_writing import write_json_atomically
@@ -95,17 +96,7 @@ class LocalBackend:
             raise ValueError(
                 "Resolve the runtime environment before submitting."
             )
-        # Keep this shell alive so its EXIT trap can remove owned
-        # caches.
-        script = "\n".join(
-            [
-                "#!/usr/bin/env bash",
-                "set -eo pipefail",
-                *environment.shell_lines(),
-                "bash run.sh",
-                "",
-            ]
-        )
+        script = render_job_script(environment)
         (self.root / "temper_job.sh").write_text(
             script, encoding="utf-8", newline="\n"
         )
@@ -128,7 +119,7 @@ class LocalBackend:
             )
         self.record.dispatcher["local_launch_intent"] = True
         self._checkpoint()
-        subprocess.Popen(
+        process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -141,6 +132,17 @@ class LocalBackend:
             start_new_session=True,
             cwd=self.root,
         )
+        deadline = time.monotonic() + 2.0
+        heartbeat = self.root / ".local-heartbeat"
+        exit_path = self.root / ".local-exit.json"
+        while time.monotonic() < deadline:
+            if (
+                heartbeat.exists()
+                or exit_path.exists()
+                or (process is not None and process.poll() is not None)
+            ):
+                break
+            time.sleep(0.02)
 
     def recover(self, job_id: str | None = None) -> bool:
         """Read the supervisor receipt without launching another
@@ -250,7 +252,8 @@ class LocalBackend:
         Raises
         ------
         ValueError
-            If an output or input path escapes the attempt directory.
+            If the bundle has not been packaged or an output/input path
+            escapes the attempt directory.
         OSError
             If a temporary input or intermediate output cannot be
             removed.
@@ -262,7 +265,8 @@ class LocalBackend:
                 raise ValueError("Input path escapes the attempt directory.")
             path.unlink(missing_ok=True)
         files = self._bundle.files
-        assert files is not None
+        if files is None:
+            raise ValueError("Bundle has not been packaged.")
         temporary_names = {
             *files.training_input_files.values(),
             *files.test_input_files.values(),
@@ -302,6 +306,21 @@ class LocalBackend:
 
 
 def _supervise(root: Path) -> None:
+    """Supervise a local Bash attempt process and record durable receipts.
+
+    Parameters
+    ----------
+    root : Path
+        Absolute attempt directory containing ``temper_job.sh``.
+
+    Raises
+    ------
+    FileExistsError
+        If ``.local-started`` already exists because a supervisor was
+        already launched for this attempt.
+    OSError
+        If receipt, log, or heartbeat files cannot be created or written.
+    """
     # Exclusive creation prevents accidental duplicate supervisors from
     # launching.
     with (root / ".local-started").open("x", encoding="utf-8"):
@@ -326,6 +345,7 @@ def _supervise(root: Path) -> None:
             )
             return
         cancelled = False
+        (root / ".local-heartbeat").touch()
         while child.poll() is None:
             (root / ".local-heartbeat").touch()
             if (root / ".local-cancel").exists():
@@ -334,7 +354,10 @@ def _supervise(root: Path) -> None:
                     os.killpg(child.pid, signal.SIGTERM)
                     child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 except ProcessLookupError:
                     pass
                 # The leader may exit before its descendants. Terminate

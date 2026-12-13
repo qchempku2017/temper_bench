@@ -3,6 +3,8 @@
 Schema classes remain re-exported here for existing Python callers.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 import shlex
 from ruamel.yaml import YAML
@@ -52,9 +54,13 @@ def load_resource_profile(path: str | Path) -> RemoteResource:
             "Resource files must specify environments keyed by MLFF family."
         )
     for key in ("key_filename", "known_hosts"):
-        if data.get(key):
-            local = Path(data[key]).expanduser()
-            data[key] = str((path.parent / local).resolve())
+        if key in data and data[key] is not None:
+            raw_value = data[key]
+            if not isinstance(raw_value, str):
+                raise ValueError(f"{key} must be a string path.")
+            if raw_value:
+                local = Path(raw_value).expanduser()
+                data[key] = str((path.parent / local).resolve())
     return RemoteResource.model_validate(data)
 
 
@@ -98,9 +104,8 @@ def render_environment(environment: RuntimeEnvironment) -> list[str]:
             f"conda activate {shlex.quote(environment.conda_environment)}"
         )
     if environment.venv_path:
-        lines.append(
-            f"source {shlex.quote(environment.venv_path + '/bin/activate')}"
-        )
+        activate_path = f"{environment.venv_path.rstrip('/')}/bin/activate"
+        lines.append(f"source {shlex.quote(activate_path)}")
     lines += [
         f"export {key}={shlex.quote(value)}"
         for key, value in environment.variables.items()
@@ -134,3 +139,38 @@ def render_environment(environment: RuntimeEnvironment) -> list[str]:
                 f'export {key}="${{{key}-$temper_cache/{directory}}}"'
             )
     return lines
+
+
+def render_job_script(
+    environment: RuntimeEnvironment,
+    command: str = "bash run.sh",
+) -> str:
+    """Render the complete Bash wrapper script for one job attempt.
+
+    Parameters
+    ----------
+    environment : RuntimeEnvironment
+        Validated module, Conda/venv, cache, and environment variable
+        settings to activate before running ``command``.
+    command : str, default "bash run.sh"
+        Final shell command to execute after environment activation. It
+        must not replace the shell with ``exec`` so any cache cleanup trap
+        installed by :func:`render_environment` executes on exit.
+
+    Returns
+    -------
+    str
+        Complete UTF-8 Bash script ending with a trailing newline, using
+        ``set -eo pipefail`` so activation or execution failures stop the
+        job immediately.
+    """
+    # Keep this shell alive so its EXIT trap can remove owned caches.
+    return "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -eo pipefail",
+            *render_environment(environment),
+            command,
+            "",
+        ]
+    )

@@ -25,9 +25,24 @@ class RuntimeEnvironment(BaseModel):
 
     Parameters
     ----------
-    **data : object
-        Values for the attributes below. Unknown setting names are
-        rejected.
+    modules : list[str], optional
+        Software modules to load in order using ``module load``.
+    conda_init : str or None, default None
+        Full path to Conda's ``etc/profile.d/conda.sh`` activation script.
+    conda_environment : str or None, default None
+        Name or full directory path of the Conda environment to activate.
+    venv_path : str or None, default None
+        Full directory path of a Python virtual environment.
+    variables : dict[str, str], optional
+        Environment variable names and values to export before execution.
+    image : str or None, default None
+        Container image containing the software for a Bohrium job.
+    cache_root : str or None, default None
+        Full path to a directory for temporary compiler caches.
+    required_executables : list[str], optional
+        Executable names that must be available after activation.
+    check_dependencies : bool, default False
+        Whether to run ``python -m pip check`` after activation.
 
     Attributes
     ----------
@@ -93,6 +108,22 @@ class RuntimeEnvironment(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
+        """Validate activation exclusivity, absolute POSIX paths, and shell variable names.
+
+        Returns
+        -------
+        Self
+            Validated runtime environment configuration.
+
+        Raises
+        ------
+        ValueError
+            If ``conda_init`` is set without ``conda_environment``, both
+            virtual-environment and Conda activation are selected, an
+            activation or cache path is not an absolute POSIX path,
+            ``cache_root`` is ``/`` or contains ``..`` or ``\\``, or an
+            environment variable name is not a valid shell identifier.
+        """
         if self.conda_init and not self.conda_environment:
             raise ValueError("conda_init requires conda_environment.")
         if self.venv_path and (self.conda_init or self.conda_environment):
@@ -101,6 +132,16 @@ class RuntimeEnvironment(BaseModel):
             if value and not PurePosixPath(value).is_absolute():
                 raise ValueError(
                     "Activation paths must be absolute runner paths."
+                )
+        if self.cache_root is not None:
+            cache_path = PurePosixPath(self.cache_root)
+            if (
+                cache_path == PurePosixPath("/")
+                or ".." in cache_path.parts
+                or "\\" in self.cache_root
+            ):
+                raise ValueError(
+                    "cache_root must be a safe absolute POSIX directory."
                 )
         if any(
             not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
@@ -131,14 +172,56 @@ class RemoteResource(BaseModel):
 
     Parameters
     ----------
-    **data : object
-        Values for the attributes below. Unknown settings are rejected.
+    name : str
+        Human-readable resource name used in CLI filters.
+    backend : Literal["Local", "Slurm", "PBS", "Bohrium"]
+        Execution backend where the job runs.
+    remote_root : str or None, default None
+        Full Linux path to the parent directory for uploaded jobs on an
+        SSH resource.
+    hostname : str or None, default None
+        Address of the SSH server.
+    username : str or None, default None
+        Account used to log in to the SSH server.
+    port : int, default 22
+        SSH port in ``[1, 65535]``.
+    key_filename : str or None, default None
+        Local path to the SSH private key file.
+    known_hosts : str or None, default None
+        Local path to the trusted SSH server keys file.
+    passphrase_env : str or None, default None
+        Local environment variable name containing the SSH key passphrase.
+    password_env : str or None, default None
+        Local environment variable name containing the SSH password.
+    proxy_command : str or None, default None
+        Optional OpenSSH proxy command for jumping through an intermediate host.
+    timeout : int, default 30
+        Connection and SSH command timeout in seconds.
+    bohrium_project_id : int or None, default None
+        Bohrium project identifier (also accepts alias ``project_id``).
+    bohrium_access_key_env : str, default "BOHRIUM_ACCESS_KEY"
+        Local Bohrium credential variable name (also accepts alias
+        ``access_key_env``).
+    bohrium_machine_type : str, default ""
+        Bohrium machine type (also accepts alias ``machine_type``).
+    bohrium_platform : str, default "ali"
+        Bohrium platform identifier (also accepts alias ``platform``).
+    resources : dict[str, JsonValue], optional
+        Scheduler resource requests such as node, CPU, GPU, and queue options.
+    slurm_preflight : bool, default False
+        Whether to run ``sbatch --test-only`` before submitting on Slurm
+        (also accepts alias ``slurm_test_only``).
+    resolved_environment : RuntimeEnvironment or None, default None
+        Environment settings saved for a particular submission (also
+        accepts alias ``environment``).
+    environments : dict[str, RuntimeEnvironment], optional
+        Software settings keyed by MLFF family name.
 
     Attributes
     ----------
     name : str
         Human-readable resource name used in CLI filters.
-    backend : str
+    backend : Literal["Local", "Slurm", "PBS", "Bohrium"]
         Where the job runs: Local starts it on this machine; Slurm and
         PBS submit it to a cluster through SSH; Bohrium uses its cloud
         service. Local requires Linux or WSL with Bash, not native
@@ -256,6 +339,20 @@ class RemoteResource(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
+        """Validate backend-specific credentials, paths, and scheduler resource options.
+
+        Returns
+        -------
+        Self
+            Validated execution resource profile.
+
+        Raises
+        ------
+        ValueError
+            If required SSH or Bohrium fields are missing, ``remote_root``
+            is not a safe absolute POSIX scratch path, scheduler options
+            or counts are invalid, or Slurm task/CPU settings conflict.
+        """
         if self.backend in {"Slurm", "PBS"}:
             if not (
                 self.hostname
@@ -309,6 +406,14 @@ class RemoteResource(BaseModel):
                     raise ValueError(
                         f"{name} must be an integer >= {minimum}."
                     )
+        if "queue_name" in self.resources and not isinstance(
+            self.resources["queue_name"], str
+        ):
+            raise ValueError("queue_name must be a string.")
+        if "kwargs" in self.resources and not isinstance(
+            self.resources["kwargs"], dict
+        ):
+            raise ValueError("kwargs must be a mapping.")
         flags: list[str] = []
         if "custom_flags" in self.resources:
             raw_flags = self.resources["custom_flags"]
@@ -355,7 +460,7 @@ class RemoteResource(BaseModel):
 
         Returns
         -------
-        RemoteResource
+        Self
             Validated profile with local key paths resolved against the
             file.
 
@@ -368,4 +473,7 @@ class RemoteResource(BaseModel):
         """
         from temper.job_management.resources import load_resource_profile
 
-        return cls.model_validate(load_resource_profile(path).model_dump())
+        profile = load_resource_profile(path)
+        if cls is RemoteResource:
+            return profile
+        return cls.model_validate(profile.model_dump())
