@@ -13,6 +13,7 @@ from uuid import UUID
 
 import numpy as np
 from pydantic import (
+    ValidationInfo,
     ConfigDict,
     Field,
     field_serializer,
@@ -501,7 +502,7 @@ class SplitGroup(ManagedIdentityModel):
             raise ValueError(f"repeat_id must be non-negative, got {value}.")
         return value
 
-    def _validate_before_identity(self) -> None:
+    def _validate_before_identity(self, info: ValidationInfo) -> None:
         """Validate internal consistency before finalizing
         ``split_id``."""
         # Check testing set size.

@@ -11,7 +11,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from pydantic import ValidationError, model_validator
+from pydantic import ValidationError, ValidationInfo, model_validator
 
 from temper.schemas.group import GroupedDomain
 from temper.schemas.base import ManagedIdentityModel, MSONableModel
@@ -72,7 +72,7 @@ class DeclarativeIdentityModel(ManagedIdentityModel):
     must_be_positive: int
     record_id: UUID | None = None
 
-    def _validate_before_identity(self) -> None:
+    def _validate_before_identity(self, info: ValidationInfo) -> None:
         if self.must_be_positive <= 0:
             raise ValueError("must_be_positive must be positive")
 

@@ -476,7 +476,7 @@ class TrainingUnit(ManagedIdentityModel):
             return value.get("string", value)
         return value
 
-    def _validate_before_identity(self) -> None:
+    def _validate_before_identity(self, info: ValidationInfo) -> None:
         """Validate dataset shape and names without accessing local
         source files.
 

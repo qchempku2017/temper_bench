@@ -1,15 +1,24 @@
+"""Base Pydantic and MSONable models with deterministic identity management."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import copy
 import json
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Mapping, Self, cast
+from typing import Annotated, Any, ClassVar, Self, cast
 from uuid import UUID, uuid5
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
+    FiniteFloat,
     GetJsonSchemaHandler,
     JsonValue,
     PrivateAttr,
+    ValidationInfo,
     model_serializer,
     model_validator,
 )
@@ -17,7 +26,19 @@ from monty.json import MSONable
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
+from temper.utils.file_paths import validate_safe_path_component
 from temper.utils.file_writing import write_json_atomically
+
+__all__ = [
+    "DomainName",
+    "FiniteFloat",
+    "MSONableModel",
+    "ManagedIdentityModel",
+    "canonical_uuid",
+]
+
+
+DomainName = Annotated[str, AfterValidator(validate_safe_path_component)]
 
 
 class MSONableModel(BaseModel, MSONable):
@@ -104,8 +125,20 @@ class MSONableModel(BaseModel, MSONable):
     def __get_pydantic_json_schema__(
         cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
     ) -> JsonSchemaValue:
-        """Use Pydantic's schema generation instead of Monty's legacy
-        hook."""
+        """Use Pydantic's schema generation instead of Monty's legacy hook.
+
+        Parameters
+        ----------
+        core_schema : pydantic_core.CoreSchema
+            Core validation schema for the model class.
+        handler : pydantic.GetJsonSchemaHandler
+            Pydantic handler that converts ``core_schema`` into a JSON schema.
+
+        Returns
+        -------
+        pydantic.json_schema.JsonSchemaValue
+            Generated JSON schema dictionary for this model.
+        """
         return handler(core_schema)
 
     def as_dict(self) -> dict[str, Any]:
@@ -174,6 +207,26 @@ def canonical_uuid(namespace: UUID, payload: Any) -> UUID:
     whitespace. Callers are responsible for normalizing collections
     whose order is not semantically significant before passing them
     here.
+
+    Parameters
+    ----------
+    namespace : uuid.UUID
+        UUIDv5 namespace identifier for the domain schema.
+    payload : Any
+        JSON-serializable data structure without NaN or infinite floats.
+
+    Returns
+    -------
+    uuid.UUID
+        Deterministic version-5 UUID derived from ``namespace`` and the
+        canonical JSON representation of ``payload``.
+
+    Raises
+    ------
+    TypeError
+        If ``payload`` contains objects that are not JSON-serializable.
+    ValueError
+        If ``payload`` contains NaN or infinite floating-point values.
     """
     canonical_payload = json.dumps(
         payload,
@@ -200,6 +253,13 @@ class ManagedIdentityModel(MSONableModel):
     Managed-identity subclasses must not add independent
     ``mode="after"`` or ``mode="wrap"`` model validators, because their
     ordering relative to this inherited finalizer would be unclear.
+
+    Parameters
+    ----------
+    **data : object
+        Fields defined by the concrete subclass. If the managed identity field
+        is omitted or ``None``, it is computed and assigned during validation;
+        if provided, it is verified against the computed identity.
     """
 
     model_config = ConfigDict(validate_assignment=True)
@@ -216,7 +276,20 @@ class ManagedIdentityModel(MSONableModel):
 
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
-        """Validate a subclass's declarative identity configuration."""
+        """Validate a subclass's declarative identity configuration.
+
+        Parameters
+        ----------
+        **kwargs : Any
+            Keyword arguments forwarded to Pydantic's subclass initializer.
+
+        Raises
+        ------
+        TypeError
+            If the subclass overrides ``_finalize_managed_identity``, declares
+            incompatible model validators, or defines an invalid identity field,
+            namespace, schema, source path tuple, or normalizer mapping.
+        """
         super().__pydantic_init_subclass__(**kwargs)
 
         if "_finalize_managed_identity" in cls.__dict__:
@@ -240,25 +313,29 @@ class ManagedIdentityModel(MSONableModel):
                 "_validate_before_identity."
             )
 
-        identity_field = cls._IDENTITY_FIELD_NAME
-        if identity_field not in cls.model_fields:
+        identity_field = getattr(cls, "_IDENTITY_FIELD_NAME", None)
+        if not isinstance(identity_field, str) or identity_field not in cls.model_fields:
             raise TypeError(
-                f"{cls.__name__}._IDENTITY_FIELD_NAME names missing model "
-                f"field {identity_field!r}."
+                f"{cls.__name__}._IDENTITY_FIELD_NAME must name an existing "
+                f"model field, got {identity_field!r}."
             )
-        if not isinstance(cls._IDENTITY_NAMESPACE, UUID):
+        identity_namespace = getattr(cls, "_IDENTITY_NAMESPACE", None)
+        if not isinstance(identity_namespace, UUID):
             raise TypeError(
                 f"{cls.__name__}._IDENTITY_NAMESPACE must be a UUID."
             )
-        if (
-            not isinstance(cls._IDENTITY_SCHEMA, str)
-            or not cls._IDENTITY_SCHEMA
-        ):
+        identity_schema = getattr(cls, "_IDENTITY_SCHEMA", None)
+        if not isinstance(identity_schema, str) or not identity_schema:
             raise TypeError(
                 f"{cls.__name__}._IDENTITY_SCHEMA must be a non-empty string."
             )
+        identity_label = getattr(cls, "_IDENTITY_LABEL", None)
+        if not isinstance(identity_label, str) or not identity_label:
+            raise TypeError(
+                f"{cls.__name__}._IDENTITY_LABEL must be a non-empty string."
+            )
 
-        sources = cls._IDENTITY_SOURCE_FIELDS
+        sources = getattr(cls, "_IDENTITY_SOURCE_FIELDS", None)
         if not isinstance(sources, tuple) or not sources:
             raise TypeError(
                 f"{cls.__name__}._IDENTITY_SOURCE_FIELDS must be a non-empty"
@@ -320,8 +397,26 @@ class ManagedIdentityModel(MSONableModel):
 
     @staticmethod
     def _identity_json_value(value: Any) -> Any:
-        """Convert a selected source value to deterministic JSON-
-        compatible data."""
+        """Convert a selected source value to deterministic JSON-compatible data.
+
+        Parameters
+        ----------
+        value : Any
+            Source attribute value extracted from the model.
+
+        Returns
+        -------
+        Any
+            JSON-compatible representation with nested Pydantic models dumped
+            in JSON mode, UUIDs and Paths converted to strings, Enums unwrapped,
+            and lists/tuples converted to lists.
+
+        Raises
+        ------
+        TypeError
+            If ``value`` is an unordered ``set`` or ``frozenset`` without an
+            explicit normalizer.
+        """
         if isinstance(value, BaseModel):
             return value.model_dump(mode="json")
         if isinstance(value, (UUID, Path)):
@@ -345,7 +440,23 @@ class ManagedIdentityModel(MSONableModel):
         return value
 
     def _resolve_identity_source(self, source: str) -> Any:
-        """Resolve one declared dotted attribute path on this model."""
+        """Resolve one declared dotted attribute path on this model.
+
+        Parameters
+        ----------
+        source : str
+            Dotted attribute path relative to ``self``.
+
+        Returns
+        -------
+        Any
+            Attribute value resolved along ``source``.
+
+        Raises
+        ------
+        TypeError
+            If any segment along ``source`` cannot be resolved via ``getattr``.
+        """
         value: Any = self
         traversed: list[str] = []
         for segment in source.split("."):
@@ -360,8 +471,20 @@ class ManagedIdentityModel(MSONableModel):
         return value
 
     def _identity_payload(self) -> dict[str, Any]:
-        """Build the canonical payload from declared identity-source
-        paths."""
+        """Build the canonical payload from declared identity-source paths.
+
+        Returns
+        -------
+        dict[str, Any]
+            Nested dictionary containing ``"identity_schema"`` and all
+            normalized, JSON-compatible identity-source values.
+
+        Raises
+        ------
+        TypeError
+            If an identity source path cannot be resolved or conflicts with
+            another source path.
+        """
         payload: dict[str, Any] = {"identity_schema": self._IDENTITY_SCHEMA}
         for source in self._IDENTITY_SOURCE_FIELDS:
             value = self._resolve_identity_source(source)
@@ -385,25 +508,52 @@ class ManagedIdentityModel(MSONableModel):
 
         return payload
 
-    def _validate_before_identity(self) -> None:
-        """Run subclass-specific model checks before finalizing
-        identity.
+    def _validate_before_identity(self, info: ValidationInfo) -> None:
+        """Run subclass-specific model checks before finalizing identity.
 
         Subclasses may override this ordinary method instead of
         declaring a ``mode="after"`` model validator. They should raise
         ``ValueError`` for invalid model-wide state and must not
         initialize the identity directly.
+
+        Parameters
+        ----------
+        info : ValidationInfo
+            Pydantic validation info carrying optional validation ``context``.
+
+        Raises
+        ------
+        ValueError
+            If subclass-specific model invariants are violated.
         """
 
     def _compute_identity(self) -> UUID:
-        """Compute this model's deterministic UUIDv5 identity."""
+        """Compute this model's deterministic UUIDv5 identity.
+
+        Returns
+        -------
+        uuid.UUID
+            Deterministic UUIDv5 computed from ``_IDENTITY_NAMESPACE`` and
+            :meth:`_identity_payload`.
+        """
         return canonical_uuid(
             self._IDENTITY_NAMESPACE, self._identity_payload()
         )
 
     def _initialize_or_verify_identity(self) -> Self:
-        """Initialize a missing identity or verify a serialized one
-        once."""
+        """Initialize a missing identity or verify a serialized one once.
+
+        Returns
+        -------
+        Self
+            This model instance with its managed identity field populated and
+            marked initialized.
+
+        Raises
+        ------
+        ValueError
+            If a pre-populated identity does not match the computed identity.
+        """
         identity = getattr(self, self._IDENTITY_FIELD_NAME)
         if self._identity_initialized and identity is not None:
             return self
@@ -420,15 +570,36 @@ class ManagedIdentityModel(MSONableModel):
 
     @classmethod
     def _identity_source_roots(cls) -> frozenset[str]:
-        """Return top-level fields whose reassignment invalidates
-        identity."""
+        """Return top-level fields whose reassignment invalidates identity.
+
+        Returns
+        -------
+        frozenset[str]
+            Top-level field names extracted from ``_IDENTITY_SOURCE_FIELDS``.
+        """
         return frozenset(
             source.split(".", 1)[0] for source in cls._IDENTITY_SOURCE_FIELDS
         )
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Regenerate the stored identity after validated field
-        reassignment."""
+        """Regenerate the stored identity after validated field reassignment.
+
+        Parameters
+        ----------
+        name : str
+            Attribute or field name being assigned.
+        value : Any
+            New value for the attribute or field.
+
+        Raises
+        ------
+        AttributeError
+            If the caller attempts to assign directly to the system-managed
+            identity field after initialization.
+        pydantic.ValidationError
+            If the new field value fails field or model-wide validation; the
+            previous field value and identity are restored on failure.
+        """
         initialized = getattr(self, "_identity_initialized", False)
         if initialized and name == self._IDENTITY_FIELD_NAME:
             raise AttributeError(
@@ -454,28 +625,74 @@ class ManagedIdentityModel(MSONableModel):
         *,
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
+        context: dict[str, Any] | None = None,
     ) -> Self:
-        """Return a validated copy with identity regenerated from its
-        contents."""
+        """Return a validated copy with identity regenerated from its contents.
+
+        Parameters
+        ----------
+        update : Mapping[str, Any] or None, optional
+            Mapping of field names to replacement values for the new copy.
+            Frozen fields, including recorded dataset checksums, cannot
+            be replaced. Construct a new record from a new split instead.
+            Any explicit entry for the managed identity field is ignored so
+            identity is always recalculated from the updated contents.
+        deep : bool, optional
+            If ``True``, deep-copy field values before validating the new
+            instance. Defaults to ``False``.
+        context : dict[str, Any] or None, optional
+            Optional Pydantic validation context passed to
+            ``model_validate``.
+
+        Returns
+        -------
+        Self
+            Validated copy of this model with an updated deterministic
+            identity.
+
+        Raises
+        ------
+        pydantic.ValidationError
+            If the updated field values violate model validation rules.
+        ValueError
+            If an update would replace a frozen field.
+        """
         data = self.model_dump(
             mode="python",
             exclude={self._IDENTITY_FIELD_NAME},
         )
+        if deep:
+            data = copy.deepcopy(data)
         if update:
-            data.update(
-                {
-                    key: value
-                    for key, value in update.items()
-                    if key != self._IDENTITY_FIELD_NAME
-                }
-            )
+            for name in update:
+                field = type(self).model_fields.get(name)
+                if field is not None and field.frozen:
+                    raise ValueError(f"Cannot replace the recorded {name}.")
+            updates = {
+                key: copy.deepcopy(value) if deep else value
+                for key, value in update.items()
+                if key != self._IDENTITY_FIELD_NAME
+            }
+            data.update(updates)
         cls = type(self)
-        result = cls.model_validate(data)
+        result = cls.model_validate(data, context=context)
         return cast(Self, result)
 
     @model_serializer(mode="wrap")
     def serialize_managed_identity(self, handler: Any) -> dict[str, Any]:
-        """Serialize the managed identity as a standard UUID string."""
+        """Serialize the managed identity as a standard UUID string.
+
+        Parameters
+        ----------
+        handler : Any
+            Pydantic inner model serializer callable.
+
+        Returns
+        -------
+        dict[str, Any]
+            Serialized field mapping with the managed identity converted to its
+            canonical string form when present.
+        """
         data = handler(self)
         identity = data.get(self._IDENTITY_FIELD_NAME)
         if identity is not None:
@@ -485,8 +702,19 @@ class ManagedIdentityModel(MSONableModel):
     @model_validator(mode="before")
     @classmethod
     def load_monty_identity(cls, data: Any) -> Any:
-        """Accept the managed UUID in Monty's tagged-dictionary
-        format."""
+        """Accept the managed UUID in Monty's tagged-dictionary format.
+
+        Parameters
+        ----------
+        data : Any
+            Raw input mapping or object passed to model validation.
+
+        Returns
+        -------
+        Any
+            Input mapping with any Monty-encoded UUID dictionary for the
+            managed identity field unwrapped to its string representation.
+        """
         if not isinstance(data, dict):
             return data
         value = data.get(cls._IDENTITY_FIELD_NAME)
@@ -496,8 +724,26 @@ class ManagedIdentityModel(MSONableModel):
         return data
 
     @model_validator(mode="after")
-    def _finalize_managed_identity(self) -> Self:
-        """Run model-wide checks, then initialize or verify the managed
-        ID."""
-        self._validate_before_identity()
+    def _finalize_managed_identity(self, info: ValidationInfo) -> Self:
+        """Run model-wide checks, then initialize or verify the managed ID.
+
+        Parameters
+        ----------
+        info : ValidationInfo
+            Pydantic validation info forwarded to
+            :meth:`_validate_before_identity`.
+
+        Returns
+        -------
+        Self
+            Validated model instance with its managed identity initialized or
+            verified.
+
+        Raises
+        ------
+        ValueError
+            If :meth:`_validate_before_identity` or identity verification
+            fails.
+        """
+        self._validate_before_identity(info)
         return self._initialize_or_verify_identity()

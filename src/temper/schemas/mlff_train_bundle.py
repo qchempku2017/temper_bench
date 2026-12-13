@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from temper._version import __version__
 
 from temper.schemas.base import ManagedIdentityModel, MSONableModel
@@ -236,7 +236,7 @@ class MLFFTrainBundle(ManagedIdentityModel):
         """Return the mode implied by the nested TrainingUnit."""
         return self.training_unit.unit_type
 
-    def _validate_before_identity(self) -> None:
+    def _validate_before_identity(self, info: ValidationInfo) -> None:
         """Reject a fine-tuning dataset paired with a test-only
         specification."""
         if (
