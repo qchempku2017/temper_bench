@@ -1,5 +1,7 @@
 """SevenNet checkpoint fine-tuning defaults."""
 
+from __future__ import annotations
+
 from typing import ClassVar
 
 from temper.mlff.spec_builders.base import BaseSpecBuilder
@@ -9,7 +11,29 @@ from temper.schemas.mlff_spec import MLFFFileLayout, MLFFImplementation
 @BaseSpecBuilder.register(name="sevennet")
 class SevenNetSpecBuilder(BaseSpecBuilder):
     """Build a SevenNet specification; the runtime resumes its
-    pretrained weights."""
+    pretrained weights.
+
+    Parameters
+    ----------
+    **kwargs : Any
+        Builder initialization arguments forwarded to
+        :class:`~temper.mlff.spec_builders.base.BaseSpecBuilder`.
+
+    Attributes
+    ----------
+    default_file_layout : MLFFFileLayout
+        Default SevenNet packaging filenames for training configs,
+        scripts, pretrained weights, and training outputs.
+    mlff_type : str
+        Registered family key (``"sevennet"``).
+    implementations : tuple[MLFFImplementation, ...]
+        Pinned ``sevenn`` runtime dependency.
+    epoch_key : str
+        Native epoch parameter name (``"epoch"``).
+    training_defaults : dict[str, Any]
+        Default SevenNet fine-tuning parameters merged with caller
+        overrides.
+    """
 
     default_file_layout: ClassVar[MLFFFileLayout] = MLFFFileLayout(
         training_input_filenames={

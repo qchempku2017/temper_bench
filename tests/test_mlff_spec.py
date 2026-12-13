@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import json
 from pathlib import Path
 
 import pytest
@@ -12,13 +11,13 @@ import pytest
 from pydantic import ValidationError
 
 import temper.mlff as mlff
-from temper.mlff.spec_builders import DPA4CSpecBuilder
-from temper.mlff.spec_builders import DPA4SpecBuilder
-from temper.mlff.spec_builders import MACESpecBuilder
-from temper.mlff.spec_builders import MatterSimSpecBuilder
-from temper.mlff.spec_builders import NEP89SpecBuilder
-from temper.mlff.spec_builders import SevenNetSpecBuilder
-from temper.mlff.spec_builders import mlff_spec_builder_factory
+from temper.mlff.spec_builders import (
+    DPA4CSpecBuilder,
+    DPA4SpecBuilder,
+    MACESpecBuilder,
+    NEP89SpecBuilder,
+    mlff_spec_builder_factory,
+)
 from temper.schemas.artifact import LocalArtifactRef
 from temper.schemas.mlff_spec import (
     MLFFImplementation,
@@ -348,3 +347,114 @@ def test_small_value_objects_forbid_removed_metadata(tmp_path: Path) -> None:
 def test_submit_relative_path_rejects_unsafe_values(unsafe: str) -> None:
     with pytest.raises((TypeError, ValueError)):
         validate_submit_relative_path(unsafe)
+
+
+def test_spec_builder_factory_raises_value_error_for_unknown_family() -> None:
+    with pytest.raises(ValueError, match="Unsupported MLFF type"):
+        mlff_spec_builder_factory("unknown_family")
+
+
+def test_spec_builder_deep_copies_caller_parameter_mappings(
+    tmp_path: Path,
+) -> None:
+    model = tmp_path / "mace.model"
+    model.write_bytes(b"mace")
+    training = {"custom": {"nested": [1]}}
+    testing = {"default_dtype": "float32"}
+    builder = MACESpecBuilder(
+        model_name="test-model",
+        model_version="test-release",
+        pretrained_model_dir=model.parent,
+        model_filename=model.name,
+        training_parameters=training,
+        testing_parameters=testing,
+    )
+    training["custom"]["nested"].append(999)
+    testing["default_dtype"] = "float64"
+    spec = builder.build()
+    assert spec.training_parameters is not None
+    assert spec.training_parameters["custom"]["nested"] == [1]
+    assert spec.testing_parameters == {"default_dtype": "float32"}
+
+
+def test_spec_builder_rejects_device_in_testing_parameters(
+    mlff_spec_factory,
+) -> None:
+    with pytest.raises(ValueError, match="device"):
+        mlff_spec_factory("mace", testing_parameters={"device": "cpu"})
+
+
+@pytest.mark.parametrize(
+    "key",
+    (
+        "device",
+        "train_data_path",
+        "valid_data_path",
+        "load_model_path",
+        "save_path",
+        "save_checkpoint",
+    ),
+)
+def test_mattersim_spec_builder_rejects_reserved_training_keys(
+    key: str,
+    mlff_spec_factory,
+) -> None:
+    with pytest.raises(ValueError, match="TEMPER-managed"):
+        mlff_spec_factory("mattersim", training_parameters={key: "override"})
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    (
+        {"eval_interval": True},
+        {"ema": 0},
+        {"swa": 0},
+        {"save_all_checkpoints": 1},
+    ),
+)
+def test_mace_spec_builder_rejects_bool_int_mismatches(
+    parameters: dict,
+    mlff_spec_factory,
+) -> None:
+    with pytest.raises(ValueError):
+        mlff_spec_factory("mace", training_parameters=parameters)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    (
+        {"early_stop": 0.0},
+        {"early_stop": False},
+        {"start_stage2": None},
+    ),
+)
+def test_nep89_spec_builder_rejects_invalid_early_stop_and_none_ints(
+    parameters: dict,
+    mlff_spec_factory,
+) -> None:
+    with pytest.raises(ValueError):
+        mlff_spec_factory("nep89", training_parameters=parameters)
+
+
+def test_deepmd_spec_builder_isolates_defaults_and_validates_model_and_sections(
+    mlff_spec_factory,
+) -> None:
+    assert (
+        DPA4CSpecBuilder.training_defaults["loss"]
+        is not DPA4SpecBuilder.training_defaults["loss"]
+    )
+    with pytest.raises(ValueError, match="model.type"):
+        mlff_spec_factory(
+            "dpa4",
+            training_parameters={
+                "model": {"type": "standard", "type_map": ["H"]}
+            },
+        )
+    with pytest.raises(ValueError, match="model.type"):
+        mlff_spec_factory(
+            "dpa4c",
+            training_parameters={"model": {"type": "dpa4", "type_map": ["H"]}},
+        )
+    for section in ("loss", "learning_rate", "training_data"):
+        with pytest.raises(ValueError, match=section):
+            mlff_spec_factory("dpa4", training_parameters={section: "invalid"})

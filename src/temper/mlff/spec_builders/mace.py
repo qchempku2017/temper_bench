@@ -1,14 +1,41 @@
 """MACE naive fine-tuning defaults."""
 
+from __future__ import annotations
+
 from typing import Any, ClassVar
 from temper.mlff.spec_builders.base import BaseSpecBuilder
+from temper.mlff.training_settings import MACE_FINAL_EPOCH_SETTINGS
 from temper.schemas.mlff_spec import MLFFFileLayout, MLFFImplementation
 
 
 @BaseSpecBuilder.register(name="mace")
 class MACESpecBuilder(BaseSpecBuilder):
     """Build a MACE specification; see BaseSpecBuilder for source and
-    override options."""
+    override options.
+
+    Parameters
+    ----------
+    **kwargs : Any
+        Builder initialization arguments forwarded to
+        :class:`~temper.mlff.spec_builders.base.BaseSpecBuilder`.
+
+    Attributes
+    ----------
+    default_file_layout : MLFFFileLayout
+        Default MACE packaging filenames for native configs, scripts,
+        pretrained weights, and training outputs.
+    mlff_type : str
+        Registered family key (``"mace"``).
+    implementations : tuple[MLFFImplementation, ...]
+        Pinned ``mace-torch`` runtime dependency.
+    epoch_key : str
+        Native epoch parameter name (``"max_num_epochs"``).
+    patience_key : str
+        TEMPER-managed early-stopping field (``"patience"``).
+    training_defaults : dict[str, Any]
+        Default MACE fine-tuning parameters merged with caller
+        overrides.
+    """
 
     default_file_layout: ClassVar[MLFFFileLayout] = MLFFFileLayout(
         training_input_filenames={
@@ -47,11 +74,7 @@ class MACESpecBuilder(BaseSpecBuilder):
         "scaling": "rms_forces_scaling",
         "batch_size": 4,
         "max_num_epochs": 100,
-        "ema": False,
-        "swa": False,
-        "save_all_checkpoints": True,
-        "eval_interval": 1,
-        "restart_latest": False,
+        **MACE_FINAL_EPOCH_SETTINGS,
         "ema_decay": 0.999,
         "amsgrad": True,
         "clip_grad": 1.0,
@@ -77,14 +100,9 @@ class MACESpecBuilder(BaseSpecBuilder):
             epochs are invalid.
         """
         parameters = super().prepare_training()
-        for key, expected in {
-            "ema": False,
-            "swa": False,
-            "restart_latest": False,
-            "save_all_checkpoints": True,
-            "eval_interval": 1,
-        }.items():
-            if parameters.get(key) != expected:
+        for key, expected in MACE_FINAL_EPOCH_SETTINGS.items():
+            actual = parameters.get(key)
+            if type(actual) is not type(expected) or actual != expected:
                 raise ValueError(
                     f"{key} must be {expected!r} for final-epoch evaluation."
                 )

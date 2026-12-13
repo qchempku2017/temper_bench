@@ -1,19 +1,46 @@
 """MatterSim fine-tuning defaults."""
 
+from __future__ import annotations
+
 from typing import ClassVar
 
 from temper.mlff.spec_builders.base import BaseSpecBuilder
+from temper.mlff.training_settings import MATTERSIM_MANAGED_ARGUMENTS
 from temper.schemas.mlff_spec import MLFFFileLayout, MLFFImplementation
 
 
 @BaseSpecBuilder.register(name="mattersim")
 class MatterSimSpecBuilder(BaseSpecBuilder):
-    """Build a MatterSim specification from a local checkpoint
-    directory.
+    """Build a MatterSim specification from a local checkpoint file.
 
     Batch size defaults to one while upstream issue #163 remains
     unresolved in the pinned 1.2.5 release; callers can override it for
     patched builds.
+
+    Parameters
+    ----------
+    **kwargs : Any
+        Builder initialization arguments forwarded to
+        :class:`~temper.mlff.spec_builders.base.BaseSpecBuilder`.
+
+    Attributes
+    ----------
+    default_file_layout : MLFFFileLayout
+        Default MatterSim packaging filenames for training scripts,
+        pretrained weights, and training outputs.
+    mlff_type : str
+        Registered family key (``"mattersim"``).
+    implementations : tuple[MLFFImplementation, ...]
+        Pinned ``mattersim`` runtime dependency.
+    epoch_key : str
+        Native epoch parameter name (``"epochs"``).
+    patience_key : str
+        TEMPER-managed early-stopping field (``"early_stop_patience"``).
+    reserved_training_keys : frozenset[str]
+        TEMPER-managed MatterSim CLI options that callers cannot override.
+    training_defaults : dict[str, Any]
+        Default MatterSim fine-tuning parameters merged with caller
+        overrides.
     """
 
     default_file_layout: ClassVar[MLFFFileLayout] = MLFFFileLayout(
@@ -32,6 +59,7 @@ class MatterSimSpecBuilder(BaseSpecBuilder):
     implementations = (MLFFImplementation(name="mattersim", version="1.2.5"),)
     epoch_key = "epochs"
     patience_key = "early_stop_patience"
+    reserved_training_keys: ClassVar[frozenset[str]] = MATTERSIM_MANAGED_ARGUMENTS
     training_defaults = {
         "run_name": "temper",
         "epochs": 200,
