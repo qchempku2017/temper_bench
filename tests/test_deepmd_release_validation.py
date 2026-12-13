@@ -101,7 +101,9 @@ def test_resume_rejects_changed_molecular_mode(
     output = tmp_path / "output"
     output.mkdir()
     previous = {
-        "train": "passed", "molecular": previous_molecular,
+        "family": "dpa4",
+        "train": "passed",
+        "molecular": previous_molecular,
         "checkpoint_sha256": hashlib.sha256(
             checkpoint.read_bytes()
         ).hexdigest(),
@@ -119,3 +121,47 @@ def test_resume_rejects_changed_molecular_mode(
         module.main()
     assert json.loads((output / "result.json").read_text()) == previous
     assert not (output / "work").exists()
+
+
+def test_release_validation_rejects_nonpositive_timeout_and_family_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject non-positive --timeout and mismatched family on --resume-export."""
+    path = Path(__file__).parents[1] / "tools/backend_setup"
+    spec = importlib.util.spec_from_file_location(
+        "timeout_family_validation", path / "validate_deepmd_release.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    configuration = tmp_path / "model.json"
+    configuration.write_text("{}")
+    output = tmp_path / "output"
+    output.mkdir()
+    previous = {
+        "family": "dpa4",
+        "train": "passed",
+        "molecular": False,
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "configuration_sha256": hashlib.sha256(
+            configuration.read_bytes()
+        ).hexdigest(),
+    }
+    (output / "result.json").write_text(json.dumps(previous))
+    monkeypatch.setenv("SLURM_JOB_ID", "mock-job")
+
+    monkeypatch.setattr(sys, "argv", [
+        "validate.py", "dpa4", str(checkpoint), str(configuration),
+        str(output), "--timeout", "0",
+    ])
+    with pytest.raises(ValueError, match="positive integer"):
+        module.main()
+
+    monkeypatch.setattr(sys, "argv", [
+        "validate.py", "dpa4c", str(checkpoint), str(configuration),
+        str(output), "--resume-export",
+    ])
+    with pytest.raises(ValueError, match="same family"):
+        module.main()
