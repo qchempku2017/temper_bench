@@ -134,11 +134,43 @@ def test_resolver_cache_preserves_reference_order_and_rejects_escapes(
     assert calls == [
         filename.resolve()
     ]  # Same file should have been cached and not read twice.
-    unsafe = FrameReference.model_construct(
-        domain="../outside", filename="frames.extxyz", frame_index=0
+    with pytest.raises(ValueError, match="single path component"):
+        FrameReference(
+            domain="../outside", filename="frames.extxyz", frame_index=0
+        )
+
+
+def test_export_resolves_only_the_frames_it_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Export two nested training sizes without looking up unused frames.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory for ten source frames and the exported files.
+    monkeypatch : pytest.MonkeyPatch
+        Records each request for a source frame.
+    """
+    source = tmp_path / "source" / "demo"
+    source.mkdir(parents=True)
+    write(source / "frames.extxyz", [
+        make_frame("H", -float(i), str(i)) for i in range(10)
+    ])
+    resolved: list[int] = []
+    resolve = FrameReferenceResolver.resolve_source_path
+
+    def track(self: FrameReferenceResolver, reference: FrameReference) -> Path:
+        """Record the frame index and keep the original path checks."""
+        resolved.append(reference.frame_index)
+        return resolve(self, reference)
+
+    monkeypatch.setattr(FrameReferenceResolver, "resolve_source_path", track)
+    write_all_sets_in_split_group_to_extxyz(
+        _split_group(), root_path=source.parent, output_path=tmp_path / "out",
+        write_validation=False, write_extra_tests=False,
     )
-    with pytest.raises(ValueError, match="single safe"):
-        resolver.resolve_source_path(unsafe)
+    assert sorted(resolved) == [0, 1, 2, 3, 8, 9]
 
 
 def test_export_writes_exact_named_train_validation_and_test_sets(
@@ -174,6 +206,7 @@ def test_export_writes_exact_named_train_validation_and_test_sets(
     )
     output = tmp_path / "out"
     split_group = _split_group()
+    split_group.required_metric_names = ("force_errors",)
     units, resolver = write_all_sets_in_split_group_to_extxyz(
         split_group,
         root_path=source.parent,
@@ -182,6 +215,7 @@ def test_export_writes_exact_named_train_validation_and_test_sets(
         write_extra_tests=False,
     )
     assert len(units) == 3
+    assert all(unit.required_metric_names == ("force_errors",) for unit in units)
     expected_paths = {
         unit.resolve_local_dataset_path(name)
         for unit in units
@@ -296,7 +330,7 @@ def test_export_includes_cross_tests_only_when_requested(
     )
 
     with_extra_output = tmp_path / "with-extra"
-    write_all_sets_in_split_group_to_extxyz(
+    _, shared_resolver = write_all_sets_in_split_group_to_extxyz(
         other,
         root_path=source.parent,
         output_path=with_extra_output,
@@ -319,13 +353,29 @@ def test_export_includes_cross_tests_only_when_requested(
 
     monkeypatch.setattr(io_module, "write_atoms_list_to_extxyz", tracked_write)
     monkeypatch.setattr(io_module, "read", tracked_read)
+    # The second group already supplied its test set and atom count.
+    resolve = FrameReferenceResolver.resolve_source_path
+    requested: list[str] = []
+
+    def remember_source(self: FrameReferenceResolver, reference: FrameReference) -> Path:
+        """Record which sources are needed for the second export."""
+        requested.append(reference.filename)
+        return resolve(self, reference)
+
+    monkeypatch.setattr(FrameReferenceResolver, "resolve_source_path", remember_source)
     with_extra, _ = write_all_sets_in_split_group_to_extxyz(
         main,
         root_path=source.parent,
         output_path=with_extra_output,
         write_extra_tests=True,
         all_split_groups=[main, other],
+        resolver=shared_resolver,
     )
+    assert "other.extxyz" not in requested
+    for unit in with_extra:
+        assert [unit.test_set_group_names[name] for name in unit.test_sets] == [
+            main.group_name, other.group_name,
+        ]
     assert all(len(unit.test_sets) == 2 for unit in with_extra)
     assert all(
         unit.test_n_frames == 4 and unit.test_n_atoms == 6
@@ -415,3 +465,80 @@ def test_zeroshot_toggle_changes_only_returned_schema_objects(
     ) == sorted(
         path.name for path in without_zeroshot_output.rglob("*.extxyz")
     )
+
+
+def test_resolver_does_not_cache_unlabeled_source_files(tmp_path: Path) -> None:
+    from ase import Atoms
+
+    source = tmp_path / "demo"
+    source.mkdir()
+    unlabeled = source / "unlabeled.extxyz"
+    write(unlabeled, [Atoms("H", positions=[[0.0, 0.0, 0.0]])], format="extxyz")
+
+    resolver = FrameReferenceResolver(tmp_path)
+    with pytest.raises(ValueError, match="missing energy or forces"):
+        resolver.load_raw_frames(unlabeled)
+    with pytest.raises(ValueError, match="missing energy or forces"):
+        resolver.load_raw_frames(unlabeled)
+
+
+def test_export_overwrites_stale_cross_tests_filters_method_and_checks_repeat_id(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="repeat_id"):
+        build_export_filename("demo", "g", "all", "random", "test", 1, -1)
+
+    source = tmp_path / "source" / "demo"
+    source.mkdir(parents=True)
+    for filename, symbols in (("frames.extxyz", "H"), ("other.extxyz", "He2")):
+        write(
+            source / filename,
+            [
+                make_frame(symbols, -float(index), f"{filename}-{index}")
+                for index in range(10)
+            ],
+            format="extxyz",
+        )
+
+    main = _split_group().model_copy(update={"extra_tested_groups": ["other"]})
+    other_random = _other_split_group()
+    other_quests = other_random.model_copy(
+        update={
+            "train_val_split_trajectory": other_random.train_val_split_trajectory.model_copy(
+                update={"method": "quests"}
+            )
+        }
+    )
+
+    output = tmp_path / "out"
+    stale_name = build_export_filename(
+        domain="demo",
+        group_name="other",
+        grouping_strategy="all",
+        method="random",
+        role="test",
+        structure_count=len(other_random.test_set),
+        repeat_id=0,
+    )
+    stale_path = output / "demo" / stale_name
+    stale_path.parent.mkdir(parents=True)
+    write(
+        stale_path,
+        [make_frame("Li", -99.0, "stale"), make_frame("Li", -98.0, "stale2")],
+        format="extxyz",
+    )
+    stale_hash = file_sha256(stale_path)
+
+    units, _ = write_all_sets_in_split_group_to_extxyz(
+        main,
+        root_path=source.parent,
+        output_path=output,
+        write_extra_tests=True,
+        all_split_groups=[main, other_random, other_quests],
+    )
+    # Method filter excludes other_quests; stale cross-test file was overwritten.
+    assert len(units[0].test_sets) == 2
+    assert stale_name in units[0].test_sets
+    fresh_hash = file_sha256(stale_path)
+    assert fresh_hash != stale_hash
+    assert units[0].dataset_sha256[stale_name] == fresh_hash

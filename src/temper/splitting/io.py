@@ -4,11 +4,9 @@ reconstructs split datasets, and exports them deterministically."""
 from __future__ import annotations
 
 import logging
-import os
-import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from uuid import UUID
 
 from ase import Atoms
 from ase.io import read, write
@@ -17,6 +15,7 @@ from temper.schemas.split import SplitGroup
 from temper.schemas.frame_reference import FrameReference
 from temper.schemas.train_unit import TrainingUnit
 from temper.utils.file_hashing import cache_dataset_hashes
+from temper.utils.file_writing import atomic_text_writer
 from temper.utils.defaults import (
     DEFAULT_SPLIT_RESULTS_DIR,
     DEFAULT_DATA_DIR,
@@ -27,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 #: Dataset roles accepted in export filenames.
-_ROLES: Tuple[str, ...] = ("train", "validation", "test")
+_ROLES: tuple[str, ...] = ("train", "validation", "test")
 
 #: Characters kept verbatim when sanitizing identity components for filenames.
 _SAFE_FILENAME_CHARS = frozenset(
@@ -62,19 +61,25 @@ def _sanitize_component(value: str) -> str:
 
 class FrameReferenceResolver:
     """Resolve frame references to source extxyz files and cache their
-    frames as List of ase.Atoms.
+    frames as a list of ``ase.Atoms``.
 
-    Binds a single source root_path directory and provides two services:
+    Each reference points to a frame in ``root_path / domain / filename``.
+    Resolving symbolic links must keep that file inside the domain.
+    Reading all the frames in an extxyz file can be expensive, so the
+    resolver keeps the frames in memory until the export ends. Reuse it
+    across groups in the same export. Start with a new resolver when
+    the source data change.
 
-    - Escape-guarded path resolution: each :class:`FrameReference`
-    resolves to
-      ``root_path / domain / filename`` and is verified to stay within
-      the configured root_path and domain directory. This is defense in
-      depth on top of the schema-level path validation already applied
-      to :attr:`FrameReference.filename`.
-    - Per-file caching: each source extxyz file is read at most once per
-      resolver lifetime, so repeated references into the same file reuse
-      the same in-memory frame list.
+    Parameters
+    ----------
+    root_path : Path | str
+        Source ``root_path`` directory that contains one subdirectory per
+        domain. Expanded and resolved by the constructor.
+
+    Attributes
+    ----------
+    root_path : Path
+        The normalized source ``root_path`` directory.
     """
 
     def __init__(self, root_path: Path | str) -> None:
@@ -83,11 +88,8 @@ class FrameReferenceResolver:
         Parameters
         ----------
         root_path : Path | str
-            Source root_path directory that contains one subdirectory
-            per domain. Defaults to ``DEFAULT_DATA_DIR``. See
-            src.temper.utils.defaults. We recommend expanding user and
-            resolving the path before passing its value in. Always
-            expanded and resolved by this constructor.
+            Source ``root_path`` directory that contains one subdirectory
+            per domain. Always expanded and resolved by this constructor.
 
         Raises
         ------
@@ -101,11 +103,20 @@ class FrameReferenceResolver:
                 f" {self._root_path}"
             )
         #: Cache of raw frame lists keyed by resolved source file path.
-        self._cache: Dict[Path, List[Atoms]] = {}
+        self._cache: dict[Path, list[Atoms]] = {}
+        # A held-out set can be another group's cross-test. Retain its
+        # atom count so that exporting that group needs no frame lookups.
+        self._exported_test_splits: dict[Path, tuple[UUID | None, int]] = {}
 
     @property
     def root_path(self) -> Path:
-        """The normalized source root_path directory."""
+        """The normalized source root_path directory.
+
+        Returns
+        -------
+        Path
+            Normalized root directory path.
+        """
         return self._root_path
 
     def resolve_source_path(self, reference: FrameReference) -> Path:
@@ -130,25 +141,10 @@ class FrameReferenceResolver:
         Raises
         ------
         ValueError
-            If the domain is not a single safe path component, or if the
-            resolved path escapes the configured root_path/domain
+            If the resolved path escapes the configured ``root_path/domain``
             boundary.
         """
-        domain = reference.domain
-        if (
-            not domain
-            or domain in (".", "..")
-            or "/" in domain
-            or "\\" in domain
-            or Path(domain).is_absolute()
-            or Path(domain).root
-        ):
-            raise ValueError(
-                f"Reference domain {domain!r} must be a single safe path "
-                "component (no separators, no traversal)."
-            )
-
-        domain_dir = (self._root_path / domain).resolve()
+        domain_dir = (self._root_path / reference.domain).resolve()
         candidate = (domain_dir / reference.filename).resolve()
         if not candidate.is_relative_to(domain_dir):
             raise ValueError(
@@ -158,14 +154,15 @@ class FrameReferenceResolver:
             )
         return candidate
 
-    def load_raw_frames(self, path: Path) -> List[Atoms]:
+    def load_raw_frames(self, path: Path) -> list[Atoms]:
         """Return the cached raw frames of a source file, reading it at
         most once.
 
         The file is read with ``ase.io.read(path, index=":")`` on first
-        access and the resulting frame list is cached for the lifetime
-        of the resolver. The resolved path must stay within the
-        configured source root_path.
+        access, validated to have energy and forces labels on every
+        frame, and only then cached for the lifetime of the resolver.
+        The resolved path must stay within the configured source
+        ``root_path``.
 
         Parameters
         ----------
@@ -182,7 +179,7 @@ class FrameReferenceResolver:
         ------
         ValueError
             If ``path`` resolves outside the configured source
-            root_path.
+            ``root_path``, or if a frame is missing energy or forces labels.
         FileNotFoundError
             If the source file does not exist.
         """
@@ -204,21 +201,21 @@ class FrameReferenceResolver:
                 f"Reading source file {resolved.name!r}",
                 unit="frames",
             ) as progress:
-                self._cache[resolved] = list(read(resolved, index=":"))
+                frames = list(read(resolved, index=":"))
                 progress.update(
-                    completed=len(self._cache[resolved]),
+                    completed=len(frames),
                     detail=f"source {resolved.parent.name}/{resolved.name}",
                 )
             logger.debug(
                 "Read %d frame(s) from %s in %s.",
-                len(self._cache[resolved]),
+                len(frames),
                 resolved,
                 format_elapsed(time.monotonic() - read_started_at),
             )
 
-            # Check that all frames have energy and forces labels.
+            # Check that all frames have energy and forces labels before caching.
             try:
-                for frame in self._cache[resolved]:
+                for frame in frames:
                     _ = frame.get_potential_energy()
                     _ = frame.get_forces()
             except Exception as e:
@@ -228,13 +225,15 @@ class FrameReferenceResolver:
                     " train or test MLFF."
                 ) from e
 
+            self._cache[resolved] = frames
+
         return self._cache[resolved]
 
 
 def _load_frames_with_resolver(
-    references: List[FrameReference],
+    references: list[FrameReference],
     resolver: FrameReferenceResolver,
-) -> List[Atoms]:
+) -> list[Atoms]:
     """Reconstruct frames for ordered references using a shared
     resolver.
 
@@ -246,7 +245,7 @@ def _load_frames_with_resolver(
 
     Parameters
     ----------
-    references : List[FrameReference]
+    references : list[FrameReference]
         Ordered frame references to reconstruct.
     resolver : FrameReferenceResolver
         The resolver providing safe path resolution and per-file
@@ -268,7 +267,7 @@ def _load_frames_with_resolver(
     ValueError
         If a referenced frame has no energy or forces labels.
     """
-    frames: List[Atoms] = []
+    frames: list[Atoms] = []
     update_interval = max(1, len(references) // 100)
     with progress_task(
         logger,
@@ -297,37 +296,35 @@ def _load_frames_with_resolver(
 
 
 def load_frames_from_references(
-    references: List[FrameReference],
+    references: list[FrameReference],
     root_path: Path | str,
     resolver: FrameReferenceResolver | None = None,
-) -> Tuple[List[Atoms], FrameReferenceResolver]:
-    """Reconstruct independent labeled frames for ordered references.
+) -> tuple[list[Atoms], FrameReferenceResolver]:
+    """Reconstruct cached labeled frames for ordered references.
 
     Each reference is resolved to its source extxyz file under
-    ``root_path`` (see the module's source-root_path convention),
-    bounds-checked against the file, and returned in reference order.
-    All references share one resolver, so each source file is read at
-    most once during the operation; returned objects may alias cached
-    source frames and must be treated as read-only.
+    ``root_path``, bounds-checked against the file, and returned in
+    reference order. All references share one resolver, so each source
+    file is read at most once during the operation; returned objects may
+    alias cached source frames and must be treated as read-only.
 
     Parameters
     ----------
-    references : List[FrameReference]
+    references : list[FrameReference]
         Ordered frame references to reconstruct.
     root_path : Path | str
-        Source root_path directory beneath which each reference's
+        Source ``root_path`` directory beneath which each reference's
         ``domain / filename`` is located.
-    resolver: FrameReferenceResolver | None
-        Optional resolver to use instead of the default. Allows for
-        shared cache reuse. Will not reuse if not provided or its
-        ``root_path`` attribute does not match the provided
-        ``root_path``.
+    resolver : FrameReferenceResolver | None, optional
+        Optional resolver to use instead of constructing a new one.
+        Allows for shared cache reuse when its ``root_path`` attribute
+        matches the normalized ``root_path``.
 
     Returns
     -------
-    Tuple[list[Atoms], FrameReferenceResolver]
-        Independent labeled frames in reference order, and the resolver
-        used to reconstruct them.
+    tuple[list[Atoms], FrameReferenceResolver]
+        Cached labeled frames in reference order (to be treated as
+        read-only), and the resolver used to reconstruct them.
 
     Raises
     ------
@@ -357,7 +354,7 @@ def load_frames_test(
     schema: SplitGroup,
     root_path: Path | str,
     resolver: FrameReferenceResolver | None = None,
-) -> Tuple[List[Atoms], FrameReferenceResolver]:
+) -> tuple[list[Atoms], FrameReferenceResolver]:
     """Reconstruct the labeled test set of a split schema.
 
     Parameters
@@ -366,19 +363,18 @@ def load_frames_test(
         The persisted split result whose :attr:`~SplitGroup.test_set` is
         reconstructed.
     root_path : Path | str
-        Source root_path directory beneath which each reference's
+        Source ``root_path`` directory beneath which each reference's
         ``domain / filename`` is located.
-    resolver: FrameReferenceResolver | None
-        Optional resolver to use instead of the default. Allows for
-        shared cache reuse. Will not reuse if not provided or its
-        ``root_path`` attribute does not match the provided
-        ``root_path`` after expanduser and resolve.
+    resolver : FrameReferenceResolver | None, optional
+        Optional resolver to use instead of constructing a new one.
+        Allows for shared cache reuse when its ``root_path`` attribute
+        matches the normalized ``root_path``.
 
     Returns
     -------
-    Tuple[list[Atoms], FrameReferenceResolver]
-        Independent labeled test frames in schema order, and the
-        resolver used to reconstruct them.
+    tuple[list[Atoms], FrameReferenceResolver]
+        Cached labeled test frames in schema order (to be treated as
+        read-only), and the resolver used to reconstruct them.
 
     Raises
     ------
@@ -405,16 +401,16 @@ def load_frames_train_validation(
     requested_size_index: int,
     root_path: Path | str,
     resolver: FrameReferenceResolver | None = None,
-) -> Tuple[List[Atoms], List[Atoms], FrameReferenceResolver]:
-    """Reconstruct the training and validation sets at a requested size.
+) -> tuple[list[Atoms], list[Atoms], FrameReferenceResolver]:
+    """Reconstruct the training and validation sets at a requested size
+    index.
 
     The training set is the prefix of the trajectory's
     :attr:`TrainValSplitTrajectory.selected_frames` of length
-    ``requested_size``; validation is the remaining selected suffix
-    followed by ``additional_trainval_frames``. The requested size is
-    mapped to a checkpoint index before the trajectory accessors are
-    called. Both sets share one resolver, so each source file is read at
-    most once during the operation.
+    ``requested_train_sizes[requested_size_index]``; validation is the
+    remaining selected suffix followed by
+    ``additional_trainval_frames``. Both sets share one resolver, so
+    each source file is read at most once during the operation.
 
     Parameters
     ----------
@@ -423,14 +419,12 @@ def load_frames_train_validation(
     requested_size_index : int
         Index among the trajectory's requested training sizes.
     root_path : Path | str
-        Source root_path directory beneath which each reference's
-        ``domain / filename`` resolves. Defaults to
-        ``DEFAULT_DATA_DIR``. See src.temper.utils.defaults.
-    resolver: FrameReferenceResolver | None
-        Optional resolver to use instead of the default. Allows for
-        shared cache reuse. Will not reuse if not provided or its
-        ``root_path`` attribute does not match the provided
-        ``root_path`` after expanduser and resolve.
+        Source ``root_path`` directory beneath which each reference's
+        ``domain / filename`` resolves.
+    resolver : FrameReferenceResolver | None, optional
+        Optional resolver to use instead of constructing a new one.
+        Allows for shared cache reuse when its ``root_path`` attribute
+        matches the normalized ``root_path``.
 
     Returns
     -------
@@ -441,16 +435,16 @@ def load_frames_train_validation(
 
     Raises
     ------
-    ValueError
-        If ``method`` is unsupported, not represented by the schema, or
-        ambiguous, or if ``requested_size`` is not a requested training
-        size.
     NotADirectoryError
         If ``root_path`` is not an existing directory.
     FileNotFoundError
         If a referenced source file does not exist.
     IndexError
-        If a reference's ``frame_index`` is out of range.
+        If ``requested_size_index`` or a reference's ``frame_index`` is
+        out of range.
+    ValueError
+        If a referenced frame has no energy or forces labels, or if a
+        resolved path escapes the configured root_path/domain.
     """
     trajectory = schema.train_val_split_trajectory
     train_references = trajectory.get_train_set(requested_size_index)
@@ -482,14 +476,14 @@ def build_export_filename(
 
     The filename has the form::
 
-        <domain>__<strategy>__<group_name>__<method>__<role>__n<count>.extxyz
+        <domain>__<strategy>__<group_name>__<method>__<role>__n<count>__repeat<repeat_id>.extxyz
 
     Each identity component is sanitized deterministically (see
     :func:`_sanitize_component`); ``role`` is one of ``"train"``,
     ``"validation"``, or ``"test"``; and ``count`` is the number of
     structures the file contains. For the ``"train"`` role the structure
     count equals the training size. When ``grouping_strategy`` is None
-    or empty it is replaced by ``"unknown"``.
+    or empty it is replaced by ``"unknown_grouping"``.
 
     Parameters
     ----------
@@ -506,7 +500,7 @@ def build_export_filename(
         Dataset role, one of ``"train"``, ``"validation"``, ``"test"``.
     structure_count : int
         Number of structures the file contains.
-    repeat_id: int
+    repeat_id : int
         The id among repeated splits.
 
     Returns
@@ -518,14 +512,26 @@ def build_export_filename(
     Raises
     ------
     ValueError
-        If ``role`` is not one of the supported roles or if
-        ``structure_count`` is negative.
+        If ``role`` is not one of the supported roles, if
+        ``structure_count`` is negative, or if ``repeat_id`` is negative.
     """
     if role not in _ROLES:
         raise ValueError(f"role must be one of {list(_ROLES)}, got {role!r}.")
-    if structure_count < 0:
+    if (
+        isinstance(structure_count, bool)
+        or not isinstance(structure_count, int)
+        or structure_count < 0
+    ):
         raise ValueError(
             f"structure_count must be nonnegative, got {structure_count}."
+        )
+    if (
+        isinstance(repeat_id, bool)
+        or not isinstance(repeat_id, int)
+        or repeat_id < 0
+    ):
+        raise ValueError(
+            f"repeat_id must be nonnegative, got {repeat_id!r}."
         )
     strategy = grouping_strategy if grouping_strategy else "unknown_grouping"
     stem = "__".join(
@@ -544,54 +550,56 @@ def build_export_filename(
 
 def _write_atoms_list_to_extxyz(
     dest_path: Path | str,
-    atoms_list: List[Atoms],
+    atoms_list: list[Atoms],
 ) -> None:
     """Atomically write ``atoms_list`` to ``dest_path`` as a single
     extxyz file.
 
-    Frames are written to a temporary sibling file and then published
-    with :func:`os.replace`, so an interrupted write does not leave a
-    partial target. Existing targets are intentionally replaced; export
-    callers should treat the output directory as a generated-artifact
-    directory.
+    Frames are streamed through :func:`atomic_text_writer` (flushed and
+    synchronized via ``fsync`` before atomic replacement), so an
+    interrupted write does not leave a partial target. Existing targets
+    are intentionally replaced; export callers should treat the output
+    directory as a generated-artifact directory.
+
+    Parameters
+    ----------
+    dest_path : Path | str
+        Destination file path for the extxyz artifact.
+    atoms_list : list[Atoms]
+        Ordered ASE ``Atoms`` structures to write.
+
+    Raises
+    ------
+    OSError
+        If the temporary file cannot be created, written, synchronized,
+        or atomically replaced.
     """
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=dest_path.parent,
-        prefix=f".{dest_path.name}.",
-        suffix=".tmp",
+    logger.debug(
+        "Writing %d frame(s) to generated extxyz artifact %s.",
+        len(atoms_list),
+        dest_path,
     )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        logger.debug(
-            "Writing %d frame(s) to generated extxyz artifact %s.",
-            len(atoms_list),
-            dest_path,
-        )
-        write_started_at = time.monotonic()
-        with progress_task(
-            logger,
-            f"Writing dataset {dest_path.name!r}",
-            total=len(atoms_list),
-            unit="frames",
-        ) as progress:
-            write(tmp_path, atoms_list, format="extxyz")
-            progress.update(completed=len(atoms_list))
-        os.replace(tmp_path, dest_path)
-        logger.debug(
-            "Published generated extxyz artifact %s in %s.",
-            dest_path,
-            format_elapsed(time.monotonic() - write_started_at),
-        )
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    write_started_at = time.monotonic()
+    with progress_task(
+        logger,
+        f"Writing dataset {dest_path.name!r}",
+        total=len(atoms_list),
+        unit="frames",
+    ) as progress:
+        with atomic_text_writer(dest_path) as handle:
+            write(handle, atoms_list, format="extxyz")
+        progress.update(completed=len(atoms_list))
+    logger.debug(
+        "Published generated extxyz artifact %s in %s.",
+        dest_path,
+        format_elapsed(time.monotonic() - write_started_at),
+    )
 
 
 def write_atoms_list_to_extxyz(
-    atoms_list: List[Atoms],
+    atoms_list: list[Atoms],
     domain: str,
     group_name: str,
     grouping_strategy: str | None,
@@ -609,7 +617,7 @@ def write_atoms_list_to_extxyz(
     Parameters
     ----------
     atoms_list : list[Atoms]
-        Independent labeled frames to export. Must not be empty.
+        Labeled frames to export. Must not be empty.
     domain : str
         Data domain name (filename identity).
     group_name : str
@@ -621,7 +629,7 @@ def write_atoms_list_to_extxyz(
     role : str
         Dataset role (filename identity), ``'train'``, ``'validation'``
         or ``'test'``.
-    repeat_id: int
+    repeat_id : int
         Index among repeated splits for the same group.
     output_dir : Path | str
         Output directory; created if missing. Existing generated
@@ -656,11 +664,6 @@ def write_atoms_list_to_extxyz(
     return target
 
 
-def _count_frames_and_atoms(atoms_list: List[Atoms]) -> Tuple[int, int]:
-    """Return frame and total-atom counts for an in-memory dataset."""
-    return len(atoms_list), sum(len(atoms) for atoms in atoms_list)
-
-
 def write_all_sets_in_split_group_to_extxyz(
     split_group: SplitGroup,
     root_path: Path | str = DEFAULT_DATA_DIR,
@@ -685,11 +688,11 @@ def write_all_sets_in_split_group_to_extxyz(
     root_path : Path | str
         Source root_path directory beneath which each reference's
         ``domain / filename`` resolves. Defaults to
-        ``DEFAULT_DATA_DIR``. See src.temper.utils.defaults.
+        ``DEFAULT_DATA_DIR``. See ``temper.utils.defaults``.
     output_path : Path | str
         Output directory; created if missing. Existing generated
         artifacts are replaced atomically. Defaults to
-        ``DEFAULT_SPLIT_RESULTS_DIR``. See src.temper.utils.defaults.
+        ``DEFAULT_SPLIT_RESULTS_DIR``. See ``temper.utils.defaults``.
         Files will be written into each domain subfolder under
         ``output_path``.
     write_validation : bool, optional
@@ -701,11 +704,11 @@ def write_all_sets_in_split_group_to_extxyz(
         Whether to export extra testing sets from other groups. Defaults
         to ``True``. Extra tests are written beside other test files in
         the domain directory below output_path and reused across units.
-    all_split_groups : list[SplitGroup], optional
+    all_split_groups : list[SplitGroup] | None, optional
         All split groups in the same domain. Required if
         ``write_extra_tests`` is ``True``. Used to retrieve data of
         extra tests from.
-    resolver: FrameReferenceResolver | None
+    resolver : FrameReferenceResolver | None
         Optional resolver to use instead of the default. Allows for
         shared cache reuse. Will not reuse if not provided or its
         ``root_path`` attribute does not match the provided
@@ -735,183 +738,120 @@ def write_all_sets_in_split_group_to_extxyz(
     """
     root_path = Path(root_path).expanduser().resolve()
     output_path = Path(output_path).expanduser().resolve()
+    domain = split_group.domain
+    domain_output_dir = output_path / domain
 
     if write_extra_tests and (all_split_groups is None):
         raise ValueError(
             "all_split_groups must be provided if write_extra_tests is True."
         )
 
+    # Smaller training sets are prefixes of the same selection. Only
+    # resolve the remaining frames when a validation file needs them.
+    trajectory = split_group.train_val_split_trajectory
+    references = list(trajectory.selected_frames)
+    if write_validation:
+        references.extend(trajectory.additional_trainval_frames)
+    frames, resolver = load_frames_from_references(references, root_path, resolver)
     train_files: list[str] = []
     val_files: list[str | None] = []
-    test_files: list[str] = []
-    train_frame_counts: list[int] = []
-    val_frame_counts: list[int] = []
-    train_atom_counts: list[int] = []
-    val_atom_counts: list[int] = []
-
-    # Phase 1: write training sets and optionally validation sets.
-    for i in range(
-        len(split_group.train_val_split_trajectory.requested_train_sizes)
-    ):
-        atoms_train, atoms_val, resolver = load_frames_train_validation(
-            split_group, i, root_path=root_path, resolver=resolver
-        )
-        train_n_frames, train_n_atoms = _count_frames_and_atoms(atoms_train)
-        train_frame_counts.append(train_n_frames)
-        train_atom_counts.append(train_n_atoms)
-        train_files.append(
-            write_atoms_list_to_extxyz(
-                atoms_list=atoms_train,
-                domain=split_group.domain,
-                group_name=split_group.group_name,
-                grouping_strategy=split_group.grouping_strategy,
-                method=split_group.train_val_split_trajectory.method,
-                role="train",
-                repeat_id=split_group.repeat_id,
-                output_dir=output_path / split_group.domain,
-            ).name
-        )
-        val_file = None
-        val_n_frames = 0
-        val_n_atoms = 0
-        if write_validation and atoms_val:
-            val_n_frames, val_n_atoms = _count_frames_and_atoms(atoms_val)
-            val_file = write_atoms_list_to_extxyz(
-                atoms_list=atoms_val,
-                domain=split_group.domain,
-                group_name=split_group.group_name,
-                grouping_strategy=split_group.grouping_strategy,
-                method=split_group.train_val_split_trajectory.method,
-                role="validation",
-                repeat_id=split_group.repeat_id,
-                output_dir=output_path / split_group.domain,
-            ).name
-        val_files.append(val_file)
-        val_frame_counts.append(val_n_frames)
-        val_atom_counts.append(val_n_atoms)
-    # Phase 2: write the testing set of the current group.
-    atoms_test, resolver = load_frames_test(
-        split_group, root_path, resolver=resolver
-    )
-    test_n_frames, test_n_atoms = _count_frames_and_atoms(atoms_test)
-    test_files.append(
-        write_atoms_list_to_extxyz(
-            atoms_list=atoms_test,
-            domain=split_group.domain,
+    for size in trajectory.requested_train_sizes:
+        train = write_atoms_list_to_extxyz(
+            atoms_list=frames[:size],
+            domain=domain,
             group_name=split_group.group_name,
             grouping_strategy=split_group.grouping_strategy,
-            method=split_group.train_val_split_trajectory.method,
-            role="test",
+            method=trajectory.method,
+            role="train",
             repeat_id=split_group.repeat_id,
-            output_dir=output_path / split_group.domain,
-        ).name
-    )
-    test_groups = {test_files[0]: split_group.group_name}
-    # Write extra tests. Since extra test files are already written, we
-    # only need to
-    # write the paths to them into TrainingUnit objects.
-    if write_extra_tests:
-        # Find groups by matching domain, grouping strategy, group name
-        # and repeat_id.
-        all_split_groups = [] if all_split_groups is None else all_split_groups
-        for other_group in all_split_groups:
-            if (
-                other_group.domain == split_group.domain
-                and other_group.grouping_strategy
-                == split_group.grouping_strategy
-                and other_group.group_name in split_group.extra_tested_groups
-                and other_group.repeat_id == split_group.repeat_id
-            ):
-                filename = build_export_filename(
-                    domain=other_group.domain,
-                    group_name=other_group.group_name,
-                    grouping_strategy=other_group.grouping_strategy,
-                    method=other_group.train_val_split_trajectory.method,
-                    role="test",
-                    structure_count=len(other_group.test_set),
-                    repeat_id=other_group.repeat_id,
-                )
-                test_groups[filename] = other_group.group_name
-                filepath = (
-                    output_path / other_group.domain / filename
-                ).resolve()
-                atoms_test, resolver = load_frames_test(
-                    other_group, root_path, resolver=resolver
-                )
-                extra_test_n_frames, extra_test_n_atoms = (
-                    _count_frames_and_atoms(atoms_test)
-                )
-                test_n_frames += extra_test_n_frames
-                test_n_atoms += extra_test_n_atoms
-                if (
-                    not filepath.exists()
-                ):  # Other group's file not yet written.
-                    test_files.append(
-                        write_atoms_list_to_extxyz(
-                            atoms_list=atoms_test,
-                            domain=other_group.domain,
-                            group_name=other_group.group_name,
-                            grouping_strategy=other_group.grouping_strategy,
-                            method=(
-                                other_group.train_val_split_trajectory.method
-                            ),
-                            role="test",
-                            repeat_id=other_group.repeat_id,
-                            output_dir=output_path / other_group.domain,
-                        ).name
-                    )
-                else:  # Already written, just record file name.
-                    test_files.append(filename)
-    # Phase 3: build fine-tuning units in checkpoint order. All units
-    # share
-    # the same immutable test-set references and aggregate counts.
-    shared_test_sets = tuple(test_files)
-    with cache_dataset_hashes():
-        training_units: list[TrainingUnit] = [
-            TrainingUnit(
-                train_set=train_files[i],
-                val_set=val_files[i],
-                test_sets=shared_test_sets,
-                test_set_group_names=test_groups,
-                required_metric_names=split_group.required_metric_names,
-                root_path=output_path,
-                domain=split_group.domain,
+            output_dir=domain_output_dir,
+        )
+        train_files.append(train.name)
+        validation = None
+        if write_validation and size < len(frames):
+            validation = write_atoms_list_to_extxyz(
+                atoms_list=frames[size:],
+                domain=domain,
                 group_name=split_group.group_name,
                 grouping_strategy=split_group.grouping_strategy,
-                method=split_group.train_val_split_trajectory.method,
+                method=trajectory.method,
+                role="validation",
                 repeat_id=split_group.repeat_id,
-                train_n_frames=train_frame_counts[i],
-                val_n_frames=val_frame_counts[i],
-                test_n_frames=test_n_frames,
-                train_n_atoms=train_atom_counts[i],
-                val_n_atoms=val_atom_counts[i],
-                test_n_atoms=test_n_atoms,
-                split_id=split_group.split_id,
-            )
-            for i in range(len(train_files))
-        ]
+                output_dir=domain_output_dir,
+            ).name
+        val_files.append(validation)
 
-        # Phase 4: append a schema-only zero-shot unit. No dataset is
-        # written here.
-        if create_zeroshot_unit:
+    groups = [split_group]
+    if write_extra_tests and all_split_groups is not None:
+        groups.extend(
+            group for group in all_split_groups
+            if group.domain == domain
+            and group.grouping_strategy == split_group.grouping_strategy
+            and group.group_name in split_group.extra_tested_groups
+            and group.repeat_id == split_group.repeat_id
+            and group.train_val_split_trajectory.method == trajectory.method
+        )
+    test_groups: dict[str, str] = {}
+    test_n_frames = test_n_atoms = 0
+    for group in groups:
+        test_n_frames += len(group.test_set)
+        filename = build_export_filename(
+            domain=domain,
+            group_name=group.group_name,
+            grouping_strategy=group.grouping_strategy,
+            method=trajectory.method,
+            role="test",
+            structure_count=len(group.test_set),
+            repeat_id=group.repeat_id,
+        )
+        test_groups[filename] = group.group_name
+        path = (domain_output_dir / filename).resolve()
+        # An earlier run can have used this filename for different frames.
+        # Reuse only a test set written for this split during this export.
+        saved = resolver._exported_test_splits.get(path)
+        if saved is not None and saved[0] == group.split_id and path.is_file():
+            test_n_atoms += saved[1]
+            continue
+        test, resolver = load_frames_test(group, root_path, resolver=resolver)
+        atom_count = sum(map(len, test))
+        test_n_atoms += atom_count
+        write_atoms_list_to_extxyz(
+            atoms_list=test,
+            domain=domain,
+            group_name=group.group_name,
+            grouping_strategy=group.grouping_strategy,
+            method=trajectory.method,
+            role="test",
+            repeat_id=group.repeat_id,
+            output_dir=domain_output_dir,
+        )
+        resolver._exported_test_splits[path] = group.split_id, atom_count
+
+    sizes = list(trajectory.requested_train_sizes)
+    if create_zeroshot_unit:
+        sizes.append(0)
+    training_units: list[TrainingUnit] = []
+    with cache_dataset_hashes():
+        for i, size in enumerate(sizes):
+            val_file = val_files[i] if size else None
             training_units.append(
                 TrainingUnit(
-                    train_set=None,
-                    val_set=None,
-                    test_sets=shared_test_sets,
+                    train_set=train_files[i] if size else None,
+                    val_set=val_file,
+                    test_sets=tuple(test_groups),
                     test_set_group_names=test_groups,
                     required_metric_names=split_group.required_metric_names,
                     root_path=output_path,
-                    domain=split_group.domain,
+                    domain=domain,
                     group_name=split_group.group_name,
                     grouping_strategy=split_group.grouping_strategy,
-                    method=split_group.train_val_split_trajectory.method,
+                    method=trajectory.method,
                     repeat_id=split_group.repeat_id,
-                    train_n_frames=0,
-                    val_n_frames=0,
+                    train_n_frames=size,
+                    val_n_frames=len(frames) - size if val_file else 0,
                     test_n_frames=test_n_frames,
-                    train_n_atoms=0,
-                    val_n_atoms=0,
+                    train_n_atoms=sum(map(len, frames[:size])),
+                    val_n_atoms=sum(map(len, frames[size:])) if val_file else 0,
                     test_n_atoms=test_n_atoms,
                     split_id=split_group.split_id,
                 )
