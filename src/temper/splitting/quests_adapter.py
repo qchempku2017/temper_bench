@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cached_property
 import logging
-from typing import Tuple, List, Literal, Any, cast
+from typing import Any, Literal
 import math
 import time
 import threading
@@ -34,7 +34,18 @@ _BACKEND_WARNING_LOCK = threading.Lock()
 
 def _warn_backend_fallback_once(message: str) -> None:
     """Emit one fallback warning for each distinct backend failure
-    reason."""
+    reason.
+
+    Parameters
+    ----------
+    message : str
+        Warning message describing the backend fallback reason.
+
+    Warns
+    -----
+    BackendFallbackWarning
+        If ``message`` has not yet been emitted in the current process.
+    """
     with _BACKEND_WARNING_LOCK:
         if message in _WARNED_BACKEND_FALLBACKS:
             return
@@ -79,43 +90,58 @@ class QuestsDescriptorsStorage:
     contiguous descriptor matrix without re-running the descriptor
     computation.
 
-    Attributes:
-        values (np.ndarray): Concatenated per-atom descriptor matrix of
-        shape
-            ``(total_atoms, n_dims)``; frame ``i`` occupies rows
-            ``frame_offsets[i]:frame_offsets[i + 1]``.
-        frame_offsets (tuple[int, ...]): ``n_frames + 1`` non-decreasing
-        row
-            offsets; ``frame_offsets[0] == 0`` and
-            ``frame_offsets[n_frames] == values.shape[0]``.
-        quests_adapter_config (QuestsAdapterConfig): Configuration of
-        the QUESTS
-            adapter used to compute the descriptors. Used to validate
-            that the descriptors can be reused.
+    Parameters
+    ----------
+    values : np.ndarray
+        Concatenated per-atom descriptor matrix of shape
+        ``(total_atoms, n_dims)``; frame ``i`` occupies rows
+        ``frame_offsets[i]:frame_offsets[i + 1]``.
+    frame_offsets : tuple[int, ...]
+        ``n_frames + 1`` strictly increasing row offsets;
+        ``frame_offsets[0] == 0`` and
+        ``frame_offsets[n_frames] == values.shape[0]``.
+    quests_adapter_config : QuestsAdapterConfig
+        Configuration of the QUESTS adapter used to compute the
+        descriptors. Used to validate that the descriptors can be reused.
+
+    Attributes
+    ----------
+    values : np.ndarray
+        Concatenated per-atom descriptor matrix of shape
+        ``(total_atoms, n_dims)``.
+    frame_offsets : tuple[int, ...]
+        ``n_frames + 1`` strictly increasing row offsets.
+    quests_adapter_config : QuestsAdapterConfig
+        Configuration of the QUESTS adapter used to compute the
+        descriptors.
     """
 
     values: np.ndarray
-    frame_offsets: Tuple[int, ...]
+    frame_offsets: tuple[int, ...]
     quests_adapter_config: QuestsAdapterConfig
 
     def __post_init__(self) -> None:
-        """Validate the descriptor matrix and the frame offsets."""
+        """Validate the descriptor matrix and the frame offsets.
+
+        Raises
+        ------
+        ValueError
+            If ``values`` is not a 2D matrix, if ``frame_offsets`` has
+            fewer than 2 entries, is not strictly increasing, does not
+            start at 0, or does not end at ``values.shape[0]``.
+        """
         if self.values.ndim != 2:
             raise ValueError(
-                "FrameDescriptors values must be a 2D matrix, got "
+                "QuestsDescriptorsStorage values must be a 2D matrix, got "
                 f"shape {self.values.shape}."
             )
+        # Offsets delimit frames, not individual descriptor rows. There
+        # is no fixed relation between their count and ``values.shape[0]``
+        # because a frame may contain any positive number of atoms.
         if len(self.frame_offsets) < 2:
             raise ValueError(
                 "frame_offsets must contain at least 2 entries (one frame)."
             )
-        # Offsets delimit frames, not individual descriptor rows.  There
-        # is no
-        # fixed relation between their count and ``values.shape[0]``
-        # because a
-        # frame may contain any positive number of atoms.
-        if len(self.frame_offsets) < 2:
-            raise ValueError("frame_offsets must delimit at least one frame.")
         offsets = list(self.frame_offsets)
         for i in range(1, len(offsets)):
             if offsets[i] <= offsets[i - 1]:
@@ -135,19 +161,36 @@ class QuestsDescriptorsStorage:
 
     @property
     def n_frames(self) -> int:
-        """Number of frames in this descriptor set."""
+        """Number of frames in this descriptor set.
+
+        Returns
+        -------
+        int
+            Total frame count.
+        """
         return len(self.frame_offsets) - 1
 
     @property
     def n_dims(self) -> int:
-        """Number of descriptor dimensions per atom."""
+        """Number of descriptor dimensions per atom.
+
+        Returns
+        -------
+        int
+            Descriptor feature dimension.
+        """
         return self.values.shape[1]
 
     @cached_property
-    def frame_atom_counts(self) -> Tuple[int, ...]:
+    def frame_atom_counts(self) -> tuple[int, ...]:
         """Number of atoms in each frame, in frame order.
 
         Notice: this is a cached property, so it is computed only once.
+
+        Returns
+        -------
+        tuple[int, ...]
+            Per-frame atom counts in frame order.
         """
         return tuple(
             self.frame_offsets[i + 1] - self.frame_offsets[i]
@@ -160,26 +203,37 @@ class QuestsDescriptorsStorage:
         Parameters
         ----------
         frame_index : int
-            Zero-based frame index.
+            Zero-based non-negative frame index in ``[0, n_frames)``.
 
         Returns
         -------
         np.ndarray
             Per-atom descriptor matrix of shape ``(n_atoms, n_dims)``
             for the frame.
+
+        Raises
+        ------
+        IndexError
+            If ``frame_index`` is negative or greater than or equal to
+            ``n_frames``.
         """
+        if frame_index < 0 or frame_index >= self.n_frames:
+            raise IndexError(
+                f"frame_index {frame_index} is out of bounds for "
+                f"{self.n_frames} frame(s)."
+            )
         return self.values[
             self.frame_offsets[frame_index] : self.frame_offsets[
                 frame_index + 1
             ]
         ]
 
-    def get_multiple_frames(self, frame_indices: List[int]) -> np.ndarray:
+    def get_multiple_frames(self, frame_indices: list[int]) -> np.ndarray:
         """Return the concatenated descriptor rows of an ordered subset.
 
         Parameters
         ----------
-        frame_indices : List[int]
+        frame_indices : list[int]
             Ordered frame indices; the result concatenates their
             per-atom descriptor rows in this order.
 
@@ -196,14 +250,16 @@ class QuestsDescriptorsStorage:
         """
         indices = list(frame_indices)
         if not indices:
-            raise ValueError("concat requires at least one frame index.")
+            raise ValueError(
+                "get_multiple_frames requires at least one frame index."
+            )
         return np.concatenate(
             [self.get_one_frame(index) for index in indices], axis=0
         )
 
 
 class QuestsAdapter:
-    """Explicit CPU/GPU adapter for the QUESTS entropy adapter.
+    """Explicit CPU/GPU adapter for the QUESTS descriptor and entropy backend.
 
     Wraps the verified ``quests`` import surface behind typed methods
     that resolve the configured device route, deliberately convert
@@ -212,16 +268,30 @@ class QuestsAdapter:
     performed only when a concrete route is used, so the CPU route never
     imports torch/CUDA.
 
-    Attributes:
-        config (QuestsAdapterConfig): The persistent configuration for
-        the
-            descriptor, entropy, device, and reproducibility parameters.
+    Parameters
+    ----------
+    config : QuestsAdapterConfig
+        The persistent configuration for the descriptor, entropy, device,
+        and reproducibility parameters.
+
+    Attributes
+    ----------
+    config : QuestsAdapterConfig
+        The persistent configuration for the descriptor, entropy, device,
+        and reproducibility parameters.
     """
 
     def __init__(self, config: QuestsAdapterConfig) -> None:
-        """Construct an adapter for a given configuration."""
+        """Construct an adapter for a given configuration.
+
+        Parameters
+        ----------
+        config : QuestsAdapterConfig
+            Configuration controlling descriptor computation, entropy
+            parameters, and backend device selection.
+        """
         self.config = config
-        self._cpu_backend: Tuple[Any, Any] | None = None
+        self._cpu_backend: tuple[Any, Any] | None = None
         self._gpu_entropy: Any | None = None
         self._numba_threads_configured: bool = False
         self._resolved_device: Literal["cpu", "gpu"] | None = None
@@ -229,12 +299,22 @@ class QuestsAdapter:
     # -- backend import boundaries (explicit, mockable at this level)
     # -------
 
-    def _import_cpu_backend(self) -> Tuple[Any, Any]:
+    def _import_cpu_backend(self) -> tuple[Any, Any]:
         """Lazily import and return ``(descriptor, entropy)`` CPU
         modules.
 
         Importing these modules pulls in numba but never torch, keeping
         the CPU route free of any CUDA/torch initialization.
+
+        Returns
+        -------
+        tuple[Any, Any]
+            The ``(quests.descriptor, quests.entropy)`` module pair.
+
+        Raises
+        ------
+        ImportError
+            If ``quests`` or ``numba`` is not installed.
         """
         backend = self._cpu_backend
         if backend is None:
@@ -258,9 +338,28 @@ class QuestsAdapter:
 
         This module imports torch, so it is imported only by the GPU
         route.
+
+        Returns
+        -------
+        Any
+            The ``quests.gpu.entropy`` module.
+
+        Raises
+        ------
+        ImportError
+            If ``quests`` is not installed.
         """
         if self._gpu_entropy is None:
-            import quests.gpu.entropy as gpu_entropy_module
+            try:
+                import quests.gpu.entropy as gpu_entropy_module
+            except ModuleNotFoundError as error:
+                if error.name in {"quests", "quests.gpu", "quests.gpu.entropy"}:
+                    raise ImportError(
+                        "QUESTS GPU entropy requires pip install "
+                        '"temper-bench[preprocess]" and a compatible PyTorch '
+                        "build."
+                    ) from error
+                raise
 
             self._gpu_entropy = gpu_entropy_module
         return self._gpu_entropy
@@ -269,7 +368,13 @@ class QuestsAdapter:
     # --------------------------------------------------
 
     def _gpu_device_string(self) -> str:
-        """Return the torch device string for the GPU route."""
+        """Return the torch device string for the GPU route.
+
+        Returns
+        -------
+        str
+            Configured ``gpu_device`` string, or ``"cuda"`` when unset.
+        """
         return (
             self.config.gpu_device
             if self.config.gpu_device is not None
@@ -278,7 +383,17 @@ class QuestsAdapter:
 
     def _assert_gpu_available(self) -> None:
         """Raise unless torch reports a GPU; do not launch a
-        compatibility probe."""
+        compatibility probe.
+
+        Raises
+        ------
+        QuestsUnavailableError
+            If ``torch`` is not installed or reports no usable CUDA/ROCm
+            device.
+        ValueError
+            If ``config.gpu_device`` is not a valid available ``cuda``
+            device string.
+        """
         try:
             import torch  # noqa: PLC0415
         except ImportError as exc:
@@ -305,12 +420,23 @@ class QuestsAdapter:
                     "string (ROCm builds use the same spelling), "
                     f"got {device_string!r}."
                 )
-            device_index_part = device_string[len("cuda") :].lstrip(":")
-            if device_index_part and not device_index_part.isdigit():
+            if device_string == "cuda":
+                device_index = 0
+            elif device_string.startswith("cuda:"):
+                device_index_part = device_string[len("cuda:") :]
+                if not (
+                    device_index_part
+                    and device_index_part.isascii()
+                    and device_index_part.isdigit()
+                ):
+                    raise ValueError(
+                        f"Invalid CUDA device string {device_string!r}."
+                    )
+                device_index = int(device_index_part)
+            else:
                 raise ValueError(
                     f"Invalid CUDA device string {device_string!r}."
                 )
-            device_index = int(device_index_part) if device_index_part else 0
             if device_index >= torch.cuda.device_count():
                 raise ValueError(
                     f"GPU device {device_string!r} is not available; "
@@ -341,7 +467,7 @@ class QuestsAdapter:
         """
         cached_device = self._resolved_device
         if cached_device is not None:
-            return cast(Literal["cpu", "gpu"], cached_device)
+            return cached_device
 
         if self.config.device == "cpu":
             resolved: Literal["cpu", "gpu"] = "cpu"
@@ -378,8 +504,13 @@ class QuestsAdapter:
         return resolved
 
     def _configure_numba_cpu_threads(self) -> None:
-        """Apply ``config.numba_threads`` to the numba CPU kernels
-        once."""
+        """Apply ``config.numba_threads`` to the numba CPU kernels once.
+
+        Raises
+        ------
+        ImportError
+            If ``numba`` is not installed.
+        """
         if self._numba_threads_configured:
             return
         try:
@@ -406,7 +537,7 @@ class QuestsAdapter:
     # ---------------------------------------------
 
     def compute_descriptors(
-        self, frames: List[Atoms]
+        self, frames: list[Atoms]
     ) -> QuestsDescriptorsStorage:
         """Compute per-frame QUESTS descriptors for a sequence of
         structures.
@@ -418,7 +549,7 @@ class QuestsAdapter:
 
         Parameters
         ----------
-        frames : List[Atoms]
+        frames : list[Atoms]
             Non-empty sequence of ASE structures; each must contain at
             least one atom.
 
@@ -426,12 +557,12 @@ class QuestsAdapter:
         -------
         QuestsDescriptorsStorage
             Per-frame slices of the concatenated per-atom descriptors,
-            aligned with ``structures`` order.
+            aligned with ``frames`` order.
 
         Raises
         ------
         ValueError
-            If ``structures`` is empty or any structure has no atoms.
+            If ``frames`` is empty or any structure has no atoms.
         QuestsNumericalError
             If the descriptor matrix contains non-finite values.
         """
@@ -510,14 +641,23 @@ class QuestsAdapter:
         Deliberate conversion: the array is made contiguous and cast to
         the torch dtype matching ``config.descriptor_dtype`` on the
         resolved GPU device.
+
+        Parameters
+        ----------
+        array : np.ndarray
+            NumPy descriptor matrix to convert.
+
+        Returns
+        -------
+        Any
+            Contiguous ``torch.Tensor`` on the configured GPU device.
+
+        Raises
+        ------
+        ImportError
+            If ``torch`` is not installed.
         """
-        try:
-            import torch
-        except ImportError as e:
-            raise ImportError(
-                "QUESTS entropy computation GPU backend requires PyTorch, but"
-                " not installed."
-            ) from e
+        import torch
 
         if self.config.descriptor_dtype == "float32":
             torch_dtype = torch.float32
@@ -533,7 +673,25 @@ class QuestsAdapter:
     @staticmethod
     def _validate_scalar_entropy_result(value: float, what: str) -> None:
         """Reject NaN and warn without rejecting an infinite scalar
-        result."""
+        result.
+
+        Parameters
+        ----------
+        value : float
+            Scalar entropy value returned by the backend.
+        what : str
+            Name of the operation that produced ``value``.
+
+        Raises
+        ------
+        QuestsNumericalError
+            If ``value`` is NaN.
+
+        Warns
+        -----
+        DataQualityWarning
+            If ``value`` is positive or negative infinity.
+        """
         if math.isnan(value):
             raise QuestsNumericalError(
                 f"QUESTS {what} returned NaN; the value cannot be ranked or "
@@ -557,7 +715,26 @@ class QuestsAdapter:
     @staticmethod
     def _validate_array_entropy_result(values: np.ndarray, what: str) -> None:
         """Reject NaN and warn without rejecting infinite array
-        entries."""
+        entries.
+
+        Parameters
+        ----------
+        values : np.ndarray
+            1D array of differential entropy values returned by the
+            backend.
+        what : str
+            Name of the operation that produced ``values``.
+
+        Raises
+        ------
+        QuestsNumericalError
+            If ``values`` contains any NaN entries.
+
+        Warns
+        -----
+        DataQualityWarning
+            If ``values`` contains any infinite entries.
+        """
         nan_count = int(np.count_nonzero(np.isnan(values)))
         if nan_count:
             raise QuestsNumericalError(
@@ -604,6 +781,7 @@ class QuestsAdapter:
             If ``descriptors`` is not a 2D matrix or is empty.
         QuestsNumericalError
             If the backend returns NaN.
+
         Warns
         -----
         DataQualityWarning
@@ -675,6 +853,7 @@ class QuestsAdapter:
             feature dimension than the other.
         QuestsNumericalError
             If the backend returns NaN values or an unexpected shape.
+
         Warns
         -----
         DataQualityWarning
@@ -741,8 +920,8 @@ class QuestsAdapter:
 def compute_information_gain_per_candidate_frame(
     descriptors: QuestsDescriptorsStorage,
     adapter: QuestsAdapter,
-    selected_frame_indices: List[int],
-    candidate_frame_indices: List[int],
+    selected_frame_indices: list[int],
+    candidate_frame_indices: list[int],
 ) -> np.ndarray:
     """Return the QUESTS information gain of adding each of the
     candidate frames.
@@ -753,12 +932,12 @@ def compute_information_gain_per_candidate_frame(
         Descriptor slices for the full pool.
     adapter : QuestsAdapter
         Entropy adapter.
-    selected_frame_indices : List[int]
+    selected_frame_indices : list[int]
         Indices of selected frames in structure pool (i.e, descriptors),
         respecting selection order.
-    candidate_frame_indices : List[int]
+    candidate_frame_indices : list[int]
         Indices of candidate frames in structure pool (i.e,
-        descriptors),
+        descriptors).
 
     Returns
     -------
@@ -769,7 +948,9 @@ def compute_information_gain_per_candidate_frame(
     Raises
     ------
     QuestsNumericalError
-        If the backend returns NaN values.
+        If the backend returns NaN values or summing per-atom
+        differential entropies produces NaN (for example, combining
+        ``+inf`` and ``-inf`` within one frame).
     """
     candidate_descriptors = descriptors.get_multiple_frames(
         candidate_frame_indices
@@ -790,34 +971,11 @@ def compute_information_gain_per_candidate_frame(
             np.sum(deltas_per_atom[atom_index : atom_index + n_atoms])
         )
         atom_index += n_atoms
-    return np.array(deltas_per_structure)
-
-
-def compute_total_entropy_of_selected_frames(
-    descriptors: QuestsDescriptorsStorage,
-    adapter: QuestsAdapter,
-    selected_frame_indices: List[int],
-) -> float:
-    """Evaluate entropy of all selected frames in a pool.
-
-    The cumulative entropies and gains are computed after every
-    selection step.
-
-    Parameters
-    ----------
-    descriptors : QuestsDescriptorsStorage
-        Descriptor slices for the full pool.
-    adapter : QuestsAdapter
-        Entropy adapter.
-    selected_frame_indices : List[int]
-        Indices of selected frames in structure pool (i.e, descriptors),
-        respecting selection order.
-
-    Returns
-    -------
-    float
-        The QUESTS entropy of the selected frames.
-    """
-    return adapter.get_entropy(
-        descriptors.get_multiple_frames(selected_frame_indices)
-    )
+    result = np.asarray(deltas_per_structure, dtype=np.float64)
+    if np.any(np.isnan(result)):
+        raise QuestsNumericalError(
+            "Summing per-atom QUESTS delta_entropy values produced NaN "
+            "(for example, from combining +inf and -inf within a single "
+            "frame)."
+        )
+    return result

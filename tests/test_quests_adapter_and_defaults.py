@@ -25,6 +25,7 @@ from temper.splitting.quests_adapter import (
 
 def test_installed_quests_cpu_api_matches_adapter_contract() -> None:
     """Pin every QUESTS CPU symbol and keyword consumed by the adapter."""
+    pytest.importorskip("quests")
     import quests.descriptor as descriptor_module
     import quests.entropy as entropy_module
 
@@ -56,7 +57,7 @@ def test_installed_quests_gpu_api_matches_adapter_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Validate the optional GPU module's API without requiring torch."""
-    import quests
+    quests = pytest.importorskip("quests")
 
     fake_torch = ModuleType("torch")
     setattr(fake_torch, "Tensor", object)
@@ -320,3 +321,119 @@ def test_defaults_environment_parsing_and_public_exports(
     assert defaults.DEFAULT_SPLIT_GROUPS_FILE == "split_groups.json"
     assert defaults.DEFAULT_TRAINING_UNITS_FILE == "training_units.json"
     importlib.reload(defaults)
+
+
+def test_utils_cuda_defaults_dataset_sizes_and_atomic_writer_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import os
+    import subprocess
+    import temper.utils.cuda as cuda_utils
+    import temper.utils.defaults as defaults
+    from temper.utils.dataset_sizes import (
+        get_requested_train_sizes_from_ratios,
+    )
+    from temper.utils.file_writing import atomic_text_writer
+
+    # CUDA_VISIBLE_DEVICES disabling values short-circuit GPU detection.
+    monkeypatch.setattr(cuda_utils.shutil, "which", lambda _name: "/bin/nvidia-smi")
+    for disabled in ("", "-1", "NoDevFiles"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", disabled)
+        assert not cuda_utils.cuda_available()
+
+    # subprocess.run timeout is passed and TimeoutExpired propagates as documented.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    seen_timeouts: list[object] = []
+
+    def timed_out_run(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=10)
+
+    monkeypatch.setattr(cuda_utils.subprocess, "run", timed_out_run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        cuda_utils.cuda_available()
+    assert seen_timeouts == [10]
+
+    # defaults rejects NaN and inf in float / float-list env vars.
+    for bad_value in ("nan", "inf", "-inf"):
+        monkeypatch.setenv("BAD_FLOAT", bad_value)
+        with pytest.raises(ValueError, match="finite"):
+            defaults._env_float("BAD_FLOAT", 1.0)
+        monkeypatch.setenv("BAD_FLOAT_LIST", f"0.2,{bad_value}")
+        with pytest.raises(ValueError, match="finite"):
+            defaults._env_float_list("BAD_FLOAT_LIST", [0.2])
+
+    # dataset_sizes rejects NaN and inf cleanly.
+    with pytest.raises(ValueError, match="finite"):
+        get_requested_train_sizes_from_ratios(10, [float("nan")])
+    with pytest.raises(ValueError, match="finite"):
+        get_requested_train_sizes_from_ratios(10, [float("inf")])
+
+    # atomic_text_writer closes the raw fd if os.fdopen fails.
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def tracked_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def failing_fdopen(_fd: int, *_args, **_kwargs):
+        raise RuntimeError("fdopen boom")
+
+    monkeypatch.setattr("temper.utils.file_writing.os.close", tracked_close)
+    monkeypatch.setattr("temper.utils.file_writing.os.fdopen", failing_fdopen)
+    with pytest.raises(RuntimeError, match="fdopen boom"):
+        with atomic_text_writer(tmp_path / "out.txt"):
+            pass
+    assert len(closed_fds) == 1
+
+
+def test_quests_adapter_negative_index_nan_sum_and_cuda_device_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = QuestsAdapterConfig(device="cpu")
+    storage = QuestsDescriptorsStorage(
+        values=np.array([[1.0], [2.0], [3.0]]),
+        frame_offsets=(0, 2, 3),
+        quests_adapter_config=config,
+    )
+    with pytest.raises(IndexError, match="out of bounds"):
+        storage.get_one_frame(-1)
+    with pytest.raises(IndexError, match="out of bounds"):
+        storage.get_one_frame(2)
+
+    # Summing +inf and -inf within a single frame produces NaN and must fail.
+    class CancelingInfAdapter:
+        def delta_entropy(
+            self, candidate: np.ndarray, reference: np.ndarray
+        ) -> np.ndarray:
+            return np.array([float("inf"), -float("inf")])
+
+    with pytest.raises(QuestsNumericalError, match="produced NaN"):
+        compute_information_gain_per_candidate_frame(
+            storage, CancelingInfAdapter(), [1], [0]
+        )
+
+    # Strict CUDA device string parsing.
+    fake_torch = ModuleType("torch")
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 2,
+    )
+    setattr(fake_torch, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    QuestsAdapter(
+        QuestsAdapterConfig(device="gpu", gpu_device="cuda")
+    )._assert_gpu_available()
+    QuestsAdapter(
+        QuestsAdapterConfig(device="gpu", gpu_device="cuda:1")
+    )._assert_gpu_available()
+
+    for bad_device in ("cuda0", "cuda:", "cuda::::0", "cuda:-1"):
+        adapter = QuestsAdapter(
+            QuestsAdapterConfig(device="gpu", gpu_device=bad_device)
+        )
+        with pytest.raises(ValueError, match="Invalid CUDA device string"):
+            adapter._assert_gpu_available()
