@@ -1,8 +1,10 @@
 """Per-bundle explanations of submission checks and actions."""
 
+from __future__ import annotations
+
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class SubmissionDecision(BaseModel):
@@ -10,14 +12,22 @@ class SubmissionDecision(BaseModel):
 
     Parameters
     ----------
-    **data : object
-        Values for the attributes below.
+    bundle_id : str
+        Full scientific bundle identity, or the input path if loading failed.
+    action : Literal["new", "retry", "resume", "submitted", "resumed", "monitor", "completed", "cancelled", "blocked", "operation_failed"]
+        Previewed or completed submission action for the bundle.
+    reason : str
+        Explanation of the decision and, when needed, what to check next.
+    attempt : str or None, default None
+        Attempt directory relative to the store.
+    resource : str or None, default None
+        Execution profile name, absent when no profile could be selected.
 
     Attributes
     ----------
     bundle_id : str
         Full scientific bundle identity, or the input path if loading failed.
-    action : str
+    action : Literal["new", "retry", "resume", "submitted", "resumed", "monitor", "completed", "cancelled", "blocked", "operation_failed"]
         ``new``, ``retry``, or ``resume`` describes a preview. ``submitted``
         and ``resumed`` mean a launch was confirmed. ``monitor``, ``completed``,
         and ``cancelled`` need no new launch. ``blocked`` means evidence or
@@ -33,6 +43,8 @@ class SubmissionDecision(BaseModel):
     resource : str or None
         Execution profile name, absent when no profile could be selected.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     bundle_id: str
     action: Literal[

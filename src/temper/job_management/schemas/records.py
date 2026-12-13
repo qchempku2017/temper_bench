@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue
+
+from temper.schemas.base import MSONableModel
 
 
 def utc_now() -> str:
@@ -24,7 +26,7 @@ ComputationStatus = Literal[
 ]
 
 
-class JobRecord(BaseModel):
+class JobRecord(MSONableModel):
     """Store one attempt independently of the remote scheduler.
 
     One job record describes one submission attempt of a bundle and its
@@ -32,14 +34,48 @@ class JobRecord(BaseModel):
 
     Parameters
     ----------
-    **data : object
-        Validated values for the attributes below. Paths in dispatcher
-        state are implementation details; attempt paths are relative to
-        the store.
+    schema_version : Literal[1], default 1
+        Record format version, currently 1.
+    bundle_id : str
+        Full MLFF train bundle identity; unchanged between retries.
+    attempt_folder_name : str
+        Relative attempt directory below the bundle root.
+    resource : dict[str, JsonValue]
+        Resource settings saved when the attempt was created.
+    relative_source_bundle_path : str, default "../bundle.json"
+        Bundle path relative to the attempt directory.
+    submission_status : Literal["prepared", "uploading", "uploaded", "submitting", "submitted", "rejected", "uncertain"], default "prepared"
+        Current submission stage or outcome for this attempt.
+    computation_status : ComputationStatus, default "unknown"
+        Current computation state observed on the execution backend.
+    collection_status : Literal["pending", "verified"], default "pending"
+        Result collection verification state.
+    cleanup_status : Literal["pending", "completed"], default "pending"
+        Remote or temporary file cleanup state.
+    dispatcher : dict[str, JsonValue], optional
+        Saved DPDispatcher connection and scheduler state, without secrets.
+    downloaded_file_hashes : dict[str, str], optional
+        Retained bundle-relative filenames and SHA-256 values.
+    cancel_requested : bool, default False
+        Durable cancellation intent, written before contacting the scheduler.
+    abandoned_at : str or None, default None
+        UTC timestamp when the user stopped tracking this unresolved attempt.
+    abandoned_reason : str or None, default None
+        Explanation recorded when abandoning the attempt.
+    created_at : str, optional
+        UTC timestamp when the record was created.
+    updated_at : str, optional
+        UTC timestamp when the record was last persisted.
+    checked_at : str or None, default None
+        UTC timestamp of the last successful backend observation.
+    error : str or None, default None
+        Last operational error without credentials.
+    observation : dict[str, JsonValue], optional
+        Latest non-secret scheduler state or Bohrium status/exit code.
 
     Attributes
     ----------
-    schema_version : int
+    schema_version : Literal[1]
         Record format version, currently 1. Bundles and their file
         locations are stored in the shared bundle.json, not in this
         record.
@@ -57,7 +93,7 @@ class JobRecord(BaseModel):
         Bundle path relative to the attempt directory, normally
         ../bundle.json. The bundle is shared by all attempts and must
         retain this bundle ID.
-    submission_status : str
+    submission_status : Literal["prepared", "uploading", "uploaded", "submitting", "submitted", "rejected", "uncertain"]
         prepared, uploading, uploaded, submitting, submitted, rejected
         or uncertain. Rejected means failed preflight or a confirmed
         scheduler policy/input rejection. A nonzero client exit with
@@ -65,13 +101,13 @@ class JobRecord(BaseModel):
         scheduler may already have accepted the job. Uncertain
         submissions must be reconciled before another launch unless the user
         explicitly abandons the attempt and accepts possible duplication.
-    computation_status : str
+    computation_status : ComputationStatus
         unknown, waiting, running, completed, failed or cancelled. Completed
         means the calculation succeeded; collection may still be pending.
-    collection_status : str
+    collection_status : Literal["pending", "verified"]
         pending or verified. Verified means selected files passed hash
         checks.
-    cleanup_status : str
+    cleanup_status : Literal["pending", "completed"]
         pending or completed; remote deletion follows verified
         collection.
     dispatcher : dict[str, JsonValue]
@@ -94,9 +130,11 @@ class JobRecord(BaseModel):
         Explanation recorded when abandoning the attempt; absent until then.
         Original submission, calculation, collection, and cleanup statuses
         are retained so the unresolved history remains inspectable.
-    created_at, updated_at, checked_at : str or None
-        UTC timestamps; checked_at is absent until a successful
-        observation.
+    created_at, updated_at : str
+        UTC creation and last-update timestamps.
+    checked_at : str or None
+        UTC timestamp of the last successful observation; absent until a
+        successful observation.
     error : str or None
         Last operational error without credentials; absent after
         success.
