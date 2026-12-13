@@ -84,14 +84,16 @@ analysis. The first submission also saves its packaged file locations in the sha
 parent bundle's `files` field for later status checks and result collection.
 Later attempts must use that same layout. Neither the bundle nor its file
 locations are repeated in `job.json`.
-Each job record references that shared bundle by relative path instead of
-embedding its full contents. Keep the parent bundle with its attempts and do
-not change its scientific identity. `refresh_bundle_identity` rejects bundles
-with existing attempts; create a separate bundle for a changed experiment.
-Repeated unit/model pairs are deduplicated by bundle ID. Repeating creation
-skips IDs already present, leaving their bundles and attempts unchanged. To
-use a new dataset location for an existing ID, use a fresh output root or
-explicitly update the existing bundle's source paths.
+Each job record points to the shared bundle by relative path. Keep the
+parent bundle with its attempts. Repeating creation skips existing bundle
+IDs and preserves their saved settings, source paths and attempts. For
+example, changing just the list of requested metrics leaves the ID unchanged.
+To [calculate another metric](results-loading.md#force-errors-on-held-out-data),
+use the saved predictions directly.
+
+For NEP-89 fine-tuning, [export a nonempty validation file](data-splitting.md#export)
+for each training size. TEMPER checks this when pairing the model and data.
+Zero-shot NEP-89 needs only the test files.
 
 All selected inputs are validated before bundles are written. A later filesystem
 write failure can leave some completed bundles; rerunning skips their IDs.
@@ -99,20 +101,29 @@ The completion message reports how many bundles were created and skipped.
 
 ### Model parameter overrides
 
-Use `--model_override_config overrides.yaml` (JSON is also accepted) to supply
-the existing spec builders' `training_parameters` and `testing_parameters`:
+To compare MACE batch sizes 4 and 8, keep the original split and create
+a second bundle. If the first run used the defaults, save the following
+settings in `overrides.yaml`. If you already have an override file, copy it
+and change only `batch_size`. JSON is also accepted.
 
 ```yaml
 mace:
   mpa-0-medium:
     training_parameters:
-      max_num_epochs: 50
       batch_size: 8
-    testing_parameters:
-      default_dtype: float64
 ```
 
+~~~console
+temper_bench create_bundles ./split_results --model mace mpa-0-medium --model-override-config overrides.yaml --bundle-write-root ./bundles
+~~~
+
+The new fine-tuning experiment gets a different bundle ID. Both bundles
+refer to exactly the same training, validation and test files. Changing
+only a training parameter leaves the zero-shot calculation unchanged.
+
 The outer keys are family and variant keys, matching `--model` selections.
+Alongside `training_parameters` you can supply `testing_parameters`, for
+example `testing_parameters: {default_dtype: float64}`.
 Unselected models and unknown setting names at this level are errors. Both
 parameter entries must be dictionaries; either may be omitted. Fine-tuning
 units use the builder's training defaults with these overrides. Zero-shot units
@@ -121,6 +132,30 @@ to both modes. Existing builder rules still apply, including model-specific
 testing requirements and TEMPER-managed training settings. Training dictionaries
 are merged at the top level by the builder; a supplied nested value replaces
 the corresponding default value as a whole.
+
+In Python, start with an existing fine-tuning bundle. For a single
+independent setting, copy the specification and construct a new bundle.
+Leave `files` unset so packaging chooses the new run's locations.
+
+~~~python
+from temper.schemas.mlff_train_bundle import MLFFTrainBundle
+
+old = MLFFTrainBundle.from_json_file("bundle.json")
+spec = old.mlff_spec
+if spec.training_parameters is None:
+    raise ValueError("Choose a fine-tuning bundle for this comparison.")
+new_spec = spec.model_copy(update={
+    "training_parameters": {**spec.training_parameters, "batch_size": 8}
+})
+new = MLFFTrainBundle(training_unit=old.training_unit, mlff_spec=new_spec)
+run_dir, packaged = new.write_submit_folder()
+~~~
+
+This writes a standalone run. Use `create_bundles` above to prepare jobs
+for `job submit`. For parameters that affect other defaults, such as the
+number of epochs, use the model builder so it recalculates those defaults.
+Keep the original `bundle.json` and its settings unchanged.
+
 
 ## Building a specification
 
@@ -138,6 +173,14 @@ expanded. Checkpoint filenames use relative POSIX paths, including subdirectorie
 ~~~python
 from temper.mlff.spec_builders import MACESpecBuilder
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
+from temper.schemas.train_unit import load_training_units
+
+# Choose a group, repeat and training size present in your split.
+units = load_training_units("split_results/copper/training_units.json")
+training_unit = next(
+    unit for unit in units
+    if unit.group_name == "bulk" and unit.repeat_id == 0 and unit.train_n_frames == 60
+)
 
 spec = MACESpecBuilder(
     variant="mpa-0-medium",
@@ -174,9 +217,11 @@ the checkpoint, with the same filename stem, unless `training_parameters.model`
 is supplied explicitly. Other families do not require this JSON.
 
 ~~~python
-
-from temper.mlff.spec_builders.base import pretrained_model_variants, pretrained_model_defaults
-from temper.mlff.spec_builders import mlff_spec_builder_factory
+from temper.mlff.spec_builders import (
+    mlff_spec_builder_factory,
+    pretrained_model_defaults,
+    pretrained_model_variants,
+)
 
 variants = MACESpecBuilder.available_variants()  # tuple of case-sensitive keys
 metadata = pretrained_model_defaults("mace", "mpa-0-medium")
@@ -319,7 +364,8 @@ the portable checkpoint can be frozen again for that host.
 
 MACE follows [naive fine-tuning](https://mace-docs.readthedocs.io/en/latest/guide/finetuning.html#naive-fine-tuning):
 one head, estimated E0s, energy/force weights 10, learning rate 0.001, no weight
-decay, EMA 0.999, AMSGrad, gradient clipping 1 and seed 42. TEMPER defaults to
+decay, EMA and SWA disabled (`ema=False`, `swa=False`) for final-epoch
+evaluation, AMSGrad, gradient clipping 1, and seed 42. TEMPER defaults to
 batch size 4 and float32 (supported by the pinned 0.3.16 parser). Stress uses
 the native stress loss and weight 1; without stress labels the runtime adapter selects
 the energy/force loss.
@@ -398,6 +444,8 @@ bundle/
     training_outputs/
         training.log
         <fine-tuned model>
+        predictions/
+            <train>.npz         # final-model evaluation on the complete training file
         <adapted configuration, checkpoints, and other backend outputs>
         evaluation.pt2          # temporary DeepMD export
     testing_inputs/
@@ -443,7 +491,8 @@ to inspect configs, and `temper.mlff.pipeline.runner.run_pipeline` from Python.
 Execution checks CUDA, calls backend preparation functions (DeepMD conversion or
 SevenNet checkpoint resolution), runs native training when requested, then evaluates
 the trained model (or pretrained model for zero-shot). Predictions go under
-`testing_outputs/`; training logs and fine-tuned models go under `training_outputs/`. The runner records the
+`testing_outputs/` (and `training_outputs/predictions/` for fine-tuning training-set
+evaluation); training logs and fine-tuned models go under `training_outputs/`. The runner records the
 actual TEMPER version alongside backend package versions in result metadata.
 NEP architecture and data checks now run during runtime preparation.
 
@@ -458,10 +507,10 @@ continues; an unsupported schema version still fails validation.
 
 ## Labels and automatic stress use
 
-`TrainingUnit.dataset_stress` lazily inspects and caches each referenced file.
-`training_has_stress` and `test_has_stress` expose that information to the
-writer, which records it in the bundle. Reassigning dataset references or the root invalidates
-the cache; exported files are treated as immutable after inspection.
+Local construction of a `TrainingUnit` inspects the labels and stores
+`dataset_stress`, a mapping from original filenames to stress availability.
+The runner, adapters and result loader use `training_unit.has_stress(filename)`.
+A metadata-only load can look up these flags without opening the original datasets.
 The shared extxyz utility reads frame headers without constructing ASE Atoms.
 InfoEntry additionally reads species columns for formulas; NEP uses those
 columns to check model coverage and header periodicity. Numerical atom data is
@@ -479,7 +528,8 @@ availability. Test datasets are handled independently, so one can request
 stress while another omits it without exposing a property-selection setting.
 
 The evaluator preserves frame order and writes one compressed NumPy file per
-test dataset:
+evaluated dataset (every held-out test dataset, plus the complete training
+dataset for fine-tuning runs):
 
 | Array | Shape | ASE units |
 | --- | --- | --- |
@@ -491,18 +541,17 @@ test dataset:
 
 The runner serializes a `MLFFExperimentManifest` into `results.json` at the calculation
 root. It records training state and duration, references `bundle.json`, and
-contains `MLFFTestManifest` entries with original names, states, paths, checksums,
+contains `MLFFEvaluationManifest` entries with original names, states, paths, checksums,
 requested properties, units and evaluation durations. Package versions are
 recorded once in the experiment manifest. Each prediction NPZ contains only the
 numerical arrays listed above; no embedded JSON, object arrays or pickle are used.
 Frame and atom counts are obtained from the arrays when loading.
-There are no new per-dataset metadata, summary or training-timing JSON files.
 
-Test configurations and result manifests use schema
+Result manifests use schema
 version 1. Evaluation checks the recorded bundle identity and dataset hashes.
-Other schema versions are rejected; there are no format migration paths.
+Other schema versions are rejected.
 
-`files.result_manifest` is `"results.json"` in new fine-tuning and zero-shot
+`files.result_manifest` is `"results.json"` in fine-tuning and zero-shot
 bundles. The runner creates it before preparation, saves
 `training_wall_time_seconds` immediately after `adapter.train()` succeeds,
 and updates it after every completed test. Training time includes loading,
@@ -524,11 +573,11 @@ from temper.schemas import MLFFExperimentManifest
 
 manifest = MLFFExperimentManifest.from_json_file("calculation/results.json")
 experiment = manifest.load_results(base_dir="calculation")
-for result in experiment.test_results:
+for result in experiment.evaluation_results:
     print(result.manifest.source_filename, result.predictions["energies"])
 ```
 
-`MLFFExperimentManifest` and its `MLFFTestManifest` entries inherit from `MSONableModel`.
+`MLFFExperimentManifest` and its `MLFFEvaluationManifest` entries inherit from `MSONableModel`.
 `from_json_file()` and `to_json_file()` use field dictionaries and the shared
 atomic JSON writer. `load_results()` returns a
 separate `MLFFExperimentResult` with the settings, measured training time and
@@ -577,9 +626,9 @@ not a core TEMPER dependency, and zero-shot NEP bundles do not require it.
 ## Deliberate boundary
 
 Local regression tests can be run with `pip install -e ".[preprocess,test]"` followed
-by `python -m pytest -q`. PyYAML tests the SevenNet preparation helper; the
-remote SevenNet installation already provides it. GPU training remains an
-integration check in the pinned runner environment.
+by `python -m pytest -q` (tests requiring optional `[remote]` dependencies are
+skipped unless `[remote]` is installed). GPU training remains an integration
+check in the pinned runner environment.
 
 The generated folder is local output. Remote upload, hosts, scheduler settings,
 submission, polling, retries, result download, and benchmark metric aggregation
@@ -593,7 +642,7 @@ The populated `files` field describes these paths, all relative to the bundle ro
 | --- | --- |
 | `pretrained_model` | Copied model used to start fine-tuning or to evaluate zero-shot |
 | `training_input_files` | `train`, optional `validation`, native `config`, CLI `script`, and any converted datasets |
-| `training_output_files` | `trained_model`, `training_log`, and backend-specific output files or directories |
+| `training_output_files` | `trained_model`, `training_log`, `training_predictions` for the complete training file, and backend-specific outputs |
 | `test_input_files` | Original test filenames mapped to their copied paths under `testing_inputs/` |
 | `test_output_files` | The same original filenames mapped to corresponding NPZ paths under `testing_outputs/` |
 | `result_manifest` | `results.json` at the calculation root |
@@ -650,15 +699,14 @@ Evaluation uses one `build_calculator()` function in
 `temper.mlff.pipeline.calculators`. It imports only the selected backend.
 Adding a new calculator requires adding a branch to that function. The evaluator
 receives the bundle root explicitly, so changing the working directory does not
-change how dataset and model paths are interpreted. `temper.mlff.pipeline.runner.make_test_manifests(bundle, ...)`
-creates pending `MLFFTestManifest` entries containing execution input paths and reference checksums,
-requested properties, units, and planned prediction paths. For older local bundles
-without recorded dataset hashes, pass `bundle_root=bundle_directory` to calculate
-them from the copied inputs.
+change how dataset and model paths are interpreted.
+`temper.mlff.pipeline.runner.make_evaluation_manifests(bundle)` reads the
+recorded checksums and creates pending `MLFFEvaluationManifest` entries
+with execution paths, requested properties, units and prediction paths.
 
 The runner embeds these entries in an `MLFFExperimentManifest` and writes
 `results.json` before execution. It calls
-`run_test(manifest, bundle_root=bundle_directory)` after training. Evaluation reads
+`run_evaluation(manifest, bundle_root=bundle_directory)` after training. Evaluation reads
 shared calculator settings and model locations from the manifest's referenced
 bundle, uses each test manifest directly, and saves checksums, durations and status
 after each test. Completed tests and training measurements survive a later failure.
@@ -668,12 +716,8 @@ analysis instead reads original labels from
 Packaging records the original split-data root as an absolute path, so result
 folders can move without changing where labels are read.
 
-There is no generated `test_config.json`. Change shared evaluation settings in
-the bundle's `mlff_spec.testing_parameters` before starting a run. The previous
-`make_test_config()` and `run_test(config_path, ...)` APIs have been replaced by
-the manifest APIs above. Manifests using removed reference-archive fields must be
-regenerated; there is no automatic migration.
-Old test-config files, if present in a previously prepared folder, are ignored.
+To change evaluation settings, create a new specification with the
+desired `testing_parameters` and pair it with the original training unit.
 
 All applicable default random seeds are 42, including SevenNet and TorchNEP's
 Python API `run_seed`. MACE uses the supplied validation file when present;

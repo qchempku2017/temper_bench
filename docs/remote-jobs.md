@@ -20,7 +20,8 @@ The local process uploads inputs and asks the remote scheduler to run TEMPER.
 ## Python package organization
 
 Remote job functionality lives in `src/temper/job_management/`, with its CLI
-in `src/temper/entrypoints/job.py` alongside `run_pipeline.py` and `split.py`:
+in `src/temper/entrypoints/job.py` alongside `split.py`, `create_bundles.py`,
+`run_pipeline.py`, and `compute_metrics.py`:
 
 | Module | Purpose |
 | --- | --- |
@@ -43,13 +44,13 @@ from temper.job_management.store import JobStore
 ```
 
 The main CLI registers each command using its entrypoint module:
-`create_bundles.py`, `job.py`, `run_pipeline.py`, and `split.py` each define
-their own command arguments. `create_bundles.py` pairs the exported training
-units with model specifications and writes bundles before submission.
-Bundle writers use the job-management package's path
-and storage helpers, and the execution runtime uses its packaged-input check.
-MLFF adapters declare which model-specific outputs to retain. Data-file hashing
-remains in `temper.utils.file_hashing` because data splitting also uses it.
+`split.py`, `create_bundles.py`, `run_pipeline.py`, `job.py`, and
+`compute_metrics.py` each define their own command arguments. `create_bundles.py`
+pairs the exported training units with model specifications and writes bundles
+before submission. Path long-name normalization lives in
+`temper.utils.file_paths`, and data-file hashing lives in
+`temper.utils.file_hashing`. MLFF adapters declare which model-specific outputs
+to retain.
 
 ## Resource profiles and software environments
 
@@ -68,7 +69,8 @@ remote_root: /scratch/your-account/temper
 timeout: 30                    # Connection/command timeout in seconds
 resources:
   number_node: 1
-  cpu_per_node: 8
+  tasks_per_node: 1            # Single task per node; avoid cpu_per_node on Slurm
+  cpus_per_task: 8             # CPUs assigned to that task (--cpus-per-task)
   gpu_per_node: 1
   queue_name: gpu
   custom_flags:
@@ -77,16 +79,38 @@ resources:
 environments:
   mace:
     conda_environment: temper-mace
+    cache_root: .temper-cache  # Optional cache dir under remote_root
+    required_executables: [mace_run_train]
   dpa4:
     modules: [cuda/12.4]
     conda_environment: temper-deepmd
+    required_executables: [dp]
 ```
+
+For Slurm profiles, prefer `tasks_per_node` and `cpus_per_task` rather than
+legacy `cpu_per_node` (which DPDispatcher translates to `--ntasks-per-node`).
+`tasks_per_node` and `cpus_per_task` map directly to `--ntasks-per-node` and
+`--cpus-per-task`, so single-process GPU training gets one task with multiple
+CPU threads rather than multiple parallel tasks.
 
 Specify an entry under `environments` for every MLFF family you submit. An empty
 entry (`mace: {}`) explicitly uses the job's existing environment. Missing family
 entries are errors. The selected environment is copied into the attempt's internal
 `resolved_environment` field; changing the original profile cannot change recovery.
 User profile files do not accept `environment` or `resolved_environment`.
+
+Each environment entry also supports:
+
+- `cache_root`: relative subdirectory under `remote_root` used for model and
+  library cache environment variables (`XDG_CACHE_HOME`, `TORCH_HOME`,
+  `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `MPLCONFIGDIR`) so temporary
+  caches stay off small home directories;
+- `required_executables`: command names verified with `command -v` before
+  running the pipeline (for example `[dp]`, `[mace_run_train]`, `[sevenn]`, or
+  `[gpumd]`); and
+- `check_dependencies` (boolean, default `true`): enables startup verification
+  that `temper_bench` and any `required_executables` are available in the
+  activated environment before execution starts.
 
 Conda activation initializes Bash with `conda shell.bash hook`; the executable
 must be available in the job's PATH. Optionally set `conda_init` to an absolute
@@ -298,74 +322,47 @@ calculation process group. Recovery reads a durable local receipt; it never
 blindly restarts a process. A lost supervisor without an exit receipt remains
 unknown after its heartbeat expires and requires investigation.
 
-## Input identity and refreshing bundles
+## Keeping job inputs reproducible
 
-Normal `TrainingUnit(...)` construction calculates SHA-256 hashes of the actual
-training, optional validation, and test files when hashes are absent or empty.
-This happens before the unit's identity is finalized, including during split
-export. These hashes participate in training-unit identity and therefore bundle
-identity. When hashes are supplied, normal loading verifies those bytes;
-an edit of the same file, even with unchanged size and timestamp, is detected.
-The original record is not silently given a new identity.
+Each training unit records a SHA-256 checksum for each training,
+validation and test file. The checksums contribute to the unit ID and
+therefore to the bundle ID. A new attempt repeats a calculation with
+the same inputs. Keep the shared `bundle.json`, its attempts and the
+original split files together at their respective recorded locations.
 
-Older units with identities calculated without hashes can be inspected using
-`context={"verify_files": False}`. Adding hashes changes their identity, so
-refresh those records explicitly before packaging or submission:
+- **A training parameter changes.** [Create a new bundle](mlff-bundles.md#model-parameter-overrides)
+  using the existing split. For example, batch sizes 4 and 8 give two
+  experiments whose results can be compared on exactly the same frames.
+- **A reference value changes.** Correct the original domain files and
+  [repeat the domain's grouping, splitting and experiments](data-splitting.md#keeping-a-split-for-later-use).
+  An edited export cannot be accepted by replacing its checksum.
+- **A run fails on the cluster.** Retrying with a different resource can
+  use the original bundle, provided the scientific inputs are unchanged.
+  `job status --refresh` queries job status and leaves the inputs alone.
 
-```console
-temper_bench job refresh_bundle_identity bundle.json
-```
+Ordinary local loading and submission check the original files, even when
+their sizes and timestamps have stayed the same. During a single operation
+TEMPER shares checksums and stress information for datasets used at several
+training sizes. Packaging checks the bytes as it copies them. A new operation
+checks the files again. This also applies when loading a list with
+`temper.schemas.load_training_units(path)`.
 
-This recomputes dataset hashes and the training-unit and bundle identities,
-then replaces the bundle JSON. For `bundle.json` in the standard
-`root/model/domain/bundle__...` layout, it also renames the containing bundle
-directory to include the refreshed ID, preserving other files in that
-directory. It holds the store lock and rejects an occupied destination rather
-than overwriting it. Standalone JSON files keep their paths. The command prints
-the final bundle path.
+You can inspect stored settings on a machine without the original datasets.
 
-Directory renaming and JSON replacement are separate operations. If writing
-fails before replacement, the command attempts to restore the original
-directory name. Abrupt termination can interrupt this recovery; rerun refresh
-using the file's current path to reconcile the directory name.
-An existing attempt depends on its shared bundle. Refresh therefore rejects
-bundles in bundle directories containing attempts, and bundles inside an
-attempt directory. Create a separate bundle for a changed experiment.
-
-There is no `--output` or
-`--bundle-write-root` option for this command. Relative bundle paths and relative
-training-unit `root_path` values use the current working directory.
-Packaged file locations are cleared, so package the refreshed bundle again
-before training or evaluation. Existing job history is not rewritten.
-This also provides an explicit way to refresh a bundle after intentionally
-changing its data files. For changed MLFF parameters
-or pretrained weights, rebuild the MLFFSpec and bundle through their normal
-builders. Pretrained weights are checked against their stored hash while copying.
-
-In Python, normal construction needs no separate hashing call.
-`unit.copy_with_refreshed_dataset_hashes()` is an explicit refresh operation: it accepts
-current file bytes, discards the previous hashes and identity, and returns a new
-unit. Use it after deliberately changing data or to refresh a metadata-only
-record. It reads every distinct file once. Export, packaging and submission share short-lived hash
-caches within the operation; later independent loads read the files again.
-For a JSON list of units, `temper.schemas.load_training_units(path)` also shares
-hashes within that one load, so a test dataset used by many units is read once.
-Copying independently hashes the bytes written so a source edit during copying
-cannot silently reuse the old identity. SHA-256 reads in bounded chunks, rather
-than loading an entire dataset into memory.
-
-Historical inspection without the original datasets is explicit:
 
 ```python
+from temper.schemas.mlff_train_bundle import MLFFTrainBundle
+
 bundle = MLFFTrainBundle.from_json_file(
     "bundle.json", context={"verify_files": False}
 )
 ```
 
-This checks the metadata identities but does not establish that input files are
-available or unchanged. Submission verifies the sources again. A remote runtime
-uses this metadata mode and then verifies the **copied** inputs relative to
-`bundle.json`; it never tries to open the local submission machine's paths.
+This checks the saved identities. A remote calculation verifies the copies
+beside its `bundle.json`. It cannot detect a subsequent edit on the
+submission machine. Checking jobs and collecting outputs can proceed without
+the original datasets. [Loading scientific results](results-loading.md)
+checks all the originals again, including validation files.
 
 ## Submit and locate attempts
 
@@ -552,7 +549,9 @@ directories are excluded. A successful new job must have every expected
 prediction, `results.json` and final-model file, and those files must be nonempty.
 The serialized MLFFExperimentManifest references the experiment settings and stores
 training status, training time when measured, and
-one named entry per test dataset with its properties, units and evaluation duration.
+one named entry per evaluated dataset with its role, source group, properties,
+units and duration. A successful fine-tuning job must retain the final model's
+predictions for its complete training file as well as each held-out file.
 Package versions are recorded once in the experiment manifest. Prediction NPZ
 files contain numerical arrays only. Result manifests use schema version 1,
 with no separate timing or per-dataset metadata JSON.
