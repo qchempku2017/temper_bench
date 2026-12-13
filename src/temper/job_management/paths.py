@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 from temper.utils.defaults import DEFAULT_BUNDLE_WRITE_ROOT
+from temper.utils.file_paths import normalize_long_path
 
 if TYPE_CHECKING:
     from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 
 
-def bundle_root(value: str | Path | None = None) -> Path:
+def normalize_bundle_root(value: str | Path | None = None) -> Path:
     """Resolve an explicit or environment-configured bundle root.
 
     Parameters
@@ -28,25 +28,35 @@ def bundle_root(value: str | Path | None = None) -> Path:
     Path
         Absolute path; no directory is created.
     """
-    root = Path(value or DEFAULT_BUNDLE_WRITE_ROOT).expanduser().resolve()
-    # Explicit Windows long-path syntax works without changing machine
-    # policy.
-    # A readable nested experiment path can otherwise exceed MAX_PATH
-    # once
-    # native model output names are appended.
-    if os.name == "nt" and not str(root).startswith("\\\\?\\"):
-        name = str(root)
-        root = Path(
-            "\\\\?\\UNC\\" + name[2:]
-            if name.startswith("\\\\")
-            else "\\\\?\\" + name
-        )
-    return root
+    return normalize_long_path(value or DEFAULT_BUNDLE_WRITE_ROOT)
 
 
 def _component(value: object, limit: int = 32) -> str:
-    """Make a safe, readable directory name from a value across
-    platforms."""
+    """Make a safe, readable directory name from a value across platforms.
+
+    Parameters
+    ----------
+    value : object
+        Label or identifier converted to a string and sanitized for
+        filesystem portability.
+    limit : int, default 32
+        Maximum length of the returned directory component, must be at
+        least 10 so truncated values can include an 8-character hash
+        suffix.
+
+    Returns
+    -------
+    str
+        Sanitized directory component with unsafe characters replaced and
+        an 8-character SHA-256 suffix appended when modified or truncated.
+
+    Raises
+    ------
+    ValueError
+        If ``limit`` is less than 10.
+    """
+    if limit < 10:
+        raise ValueError("limit must be at least 10.")
     original = str(value)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", original).strip(". ") or "unnamed"
     if safe.upper().split(".")[0] in {
@@ -84,6 +94,15 @@ def bundle_directory(root: Path, bundle: MLFFTrainBundle) -> Path:
         Model/version, domain and bundle directory. The full UUID avoids
         collisions between abbreviated identities. No directory is
         created.
+
+    Notes
+    -----
+    Do not change the ``bundle__...__<mlff_train_bundle_id>`` directory name
+    pattern arbitrarily. Other components (such as bundle lookup in
+    ``temper.entrypoints.job``) rely on managed bundle directories starting
+    with ``bundle__`` and ending with ``__<mlff_train_bundle_id>`` to infer
+    and filter bundle IDs cheaply from paths without loading every
+    ``bundle.json`` file in the store.
     """
     unit = bundle.training_unit
     model = bundle.mlff_spec.pretrained_model
@@ -119,6 +138,6 @@ def next_attempt(directory: Path) -> Path:
     numbers = [
         int(p.name[8:])
         for p in directory.glob("attempt_*")
-        if p.name[8:].isdigit()
+        if p.name[8:].isascii() and p.name[8:].isdigit()
     ]
     return directory / f"attempt_{max(numbers, default=0) + 1:03d}"

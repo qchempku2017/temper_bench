@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 from temper.utils.file_hashing import copy_verified, cache_dataset_hashes
 from temper.job_management.paths import (
-    bundle_root,
+    normalize_bundle_root,
     bundle_directory,
     next_attempt,
 )
@@ -109,7 +109,7 @@ class MLFFBundleWriter:
                 "target_dir and bundle_write_root are mutually exclusive."
             )
         if target_dir is None:
-            root = bundle_root(bundle_write_root)
+            root = normalize_bundle_root(bundle_write_root)
             with store_lock(root):
                 return self.write_submit_folder(
                     next_attempt(bundle_directory(root, self.bundle))

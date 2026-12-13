@@ -11,7 +11,7 @@ import pytest
 
 from temper.entrypoints.create_bundles import create_bundles_cli
 from temper.entrypoints.main import main_parser
-from temper.job_management.paths import bundle_directory, bundle_root
+from temper.job_management.paths import bundle_directory, normalize_bundle_root
 from temper.mlff.spec_builders.base import pretrained_model_defaults
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.schemas.train_unit import TrainingUnit
@@ -83,8 +83,8 @@ def test_create_pairs_and_reuses_ids(
     for path in paths:
         bundle = MLFFTrainBundle.from_json_file(path)
         assert (
-            path
-            == bundle_directory(bundle_root(output), bundle) / "bundle.json"
+                path
+                == bundle_directory(normalize_bundle_root(output), bundle) / "bundle.json"
         )
         assert bundle.files is None
         layout = bundle.mlff_spec.file_layout
@@ -315,7 +315,7 @@ def test_cli_discovers_all_domains_and_uses_default_output(
             ]
         )
     assert result.value.code == 0
-    bundles = list(bundle_root(output).glob("*/*/bundle__*/bundle.json"))
+    bundles = list(normalize_bundle_root(output).glob("*/*/bundle__*/bundle.json"))
     assert len(bundles) == 2
     assert {
         json.loads(path.read_text())["training_unit"]["domain"]

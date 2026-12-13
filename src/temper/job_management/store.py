@@ -8,8 +8,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from temper.job_management.paths import bundle_root
-from temper.utils.file_writing import write_json_atomically
+from temper.job_management.paths import normalize_bundle_root
+from temper.utils.file_paths import resolve_path_in_bundle
 from temper.job_management.schemas.records import JobRecord, utc_now
 
 
@@ -32,7 +32,15 @@ class JobStore:
     """
 
     def __init__(self, root: str | Path | None = None) -> None:
-        self.root: Path = bundle_root(root)
+        """Initialize the job store rooted at the given bundle directory.
+
+        Parameters
+        ----------
+        root : str, Path or None, optional
+            Explicit store root, or None to use ``DEFAULT_BUNDLE_WRITE_ROOT``
+            or ``./bundles``.
+        """
+        self.root: Path = normalize_bundle_root(root)
 
     def path(self, record: JobRecord) -> Path:
         """Resolve an attempt and reject paths outside the store.
@@ -52,13 +60,15 @@ class JobStore:
         ValueError
             If the record points outside the store or to its root.
         """
-        relative = Path(record.attempt_folder_name)
-        result = (self.root / relative).resolve()
-        if (
-            relative.is_absolute()
-            or result == self.root
-            or not result.is_relative_to(self.root)
-        ):
+        try:
+            result = resolve_path_in_bundle(
+                self.root, record.attempt_folder_name
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "Attempt path must remain below the job store root."
+            ) from exc
+        if result == self.root.resolve():
             raise ValueError(
                 "Attempt path must remain below the job store root."
             )
@@ -85,11 +95,9 @@ class JobStore:
             If a record is invalid or stored at a different path than
             declared.
         """
-        result = []
+        result: list[JobRecord] = []
         for path in self.root.glob("*/*/bundle__*/attempt_*/job.json"):
-            record = JobRecord.model_validate_json(
-                path.read_text(encoding="utf-8")
-            )
+            record = JobRecord.from_json_file(path)
             if self.path(record) != path.parent.resolve():
                 raise ValueError(f"Job record path mismatch: {path}")
             result.append(record)
@@ -119,14 +127,16 @@ class JobStore:
 
         Raises
         ------
+        ValueError
+            If the record's attempt directory escapes the job store root.
         OSError
             If persistence fails. A later synchronization repairs
             markers from job.json if interruption occurred between
             writing these files.
         """
-        record.updated_at = utc_now()
         root = self.path(record)
-        write_json_atomically(root / "job.json", record.model_dump(mode="json"))
+        record.updated_at = utc_now()
+        record.to_json_file(root / "job.json")
         if update_markers:
             self.repair_markers(record)
         with (root / "events.jsonl").open("a", encoding="utf-8") as stream:
@@ -147,6 +157,13 @@ class JobStore:
             requires verified results; failed and cancelled can precede
             collection. Abandoned records are left untouched, including any
             marker files preserved with their history.
+
+        Raises
+        ------
+        ValueError
+            If the record's attempt directory escapes the job store root.
+        OSError
+            If a status marker file cannot be created or removed.
         """
         if record.abandoned_at is not None:
             return

@@ -6,10 +6,17 @@ import argparse
 import logging
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+)
 from ruamel.yaml import YAML
 
-from temper.job_management.paths import bundle_directory, bundle_root
+from temper.job_management.paths import bundle_directory, normalize_bundle_root
 from temper.utils.file_writing import store_lock
 from temper.mlff.spec_builders import mlff_spec_builder_factory
 from temper.mlff.spec_builders.base import pretrained_model_defaults
@@ -28,7 +35,22 @@ logger = logging.getLogger(__name__)
 
 class _ModelOverrides(BaseModel):
     """Check the two parameter dictionaries supplied for one model
-    variant."""
+    variant.
+
+    Parameters
+    ----------
+    training_parameters : dict[str, JsonValue], optional
+        Overriding training parameters for fine-tuning units.
+    testing_parameters : dict[str, JsonValue], optional
+        Overriding evaluation parameters for training and zero-shot units.
+
+    Attributes
+    ----------
+    training_parameters : dict[str, JsonValue]
+        Overriding training parameters passed to the MLFF spec builder.
+    testing_parameters : dict[str, JsonValue]
+        Overriding testing parameters passed to the MLFF spec builder.
+    """
 
     # Builders accept parameter dictionaries, but do not read the
     # override file.
@@ -137,7 +159,9 @@ def add_create_bundles_parser(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     command.add_argument(
+        "--model-override-config",
         "--model_override_config",
+        dest="model_override_config",
         type=Path,
         metavar="FILE",
         help=(
@@ -152,21 +176,63 @@ def add_create_bundles_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _load_overrides(
-    path: Path | None,
+    path: Path | str | None,
     models: list[tuple[str, str]],
 ) -> dict[str, dict[str, _ModelOverrides]]:
     """Check configuration structure; leave model parameter validation
-    to builders."""
+    to builders.
+
+    Parameters
+    ----------
+    path : Path, str, or None
+        Path to a JSON or YAML override configuration file, or ``None``
+        when no overrides are supplied. ``~`` is expanded before reading.
+    models : list[tuple[str, str]]
+        Requested ``(family, variant)`` pairs. Every family and variant
+        key in the override file must appear in ``models``.
+
+    Returns
+    -------
+    dict[str, dict[str, _ModelOverrides]]
+        Nested mapping from MLFF family to variant to validated
+        :class:`_ModelOverrides` parameter dictionaries. Returns an
+        empty dictionary when ``path`` is ``None``.
+
+    Raises
+    ------
+    ValueError
+        If the override file is empty, does not conform to the
+        ``family -> variant -> {training_parameters, testing_parameters}``
+        mapping structure, references an unknown catalog model, or
+        specifies a model not included in ``models``.
+    OSError
+        If ``path`` cannot be read.
+    ruamel.yaml.YAMLError
+        If ``path`` cannot be parsed as valid JSON or YAML.
+    """
     if path is None:
         return {}
-    data = YAML(typ="safe").load(path.expanduser().read_text(encoding="utf-8"))
+    data = YAML(typ="safe").load(
+        Path(path).expanduser().read_text(encoding="utf-8")
+    )
+    if data is None:
+        raise ValueError(
+            "Model override configuration must be a mapping from MLFF family"
+            " to variant override sections, not empty."
+        )
     # Validate family -> variant -> parameter sections together so
     # errors
     # identify the location of an invalid value within the
     # configuration.
-    overrides = TypeAdapter(
-        dict[str, dict[str, _ModelOverrides]]
-    ).validate_python(data)
+    try:
+        overrides = TypeAdapter(
+            dict[str, dict[str, _ModelOverrides]]
+        ).validate_python(data)
+    except ValidationError as error:
+        raise ValueError(
+            "Model override configuration must be a mapping from MLFF family"
+            f" to variant parameter mappings: {error}"
+        ) from error
     for family, variants in overrides.items():
         for variant in variants:
             pretrained_model_defaults(family, variant)
@@ -179,21 +245,21 @@ def _load_overrides(
 
 @cache_dataset_hashes()
 def create_bundles_cli(
-    split_results: Path,
+    split_results: Path | str,
     model_keys: list[tuple[str, str]],
     *,
     domains: list[str] | None = None,
     max_train_n_atoms: int | None = None,
-    pretrained_model_dir: Path = Path(DEFAULT_MLFF_PRETRAINED_MODELS_DIR),
-    bundle_write_root: Path | None = None,
-    model_override_config: Path | None = None,
+    pretrained_model_dir: Path | str = Path(DEFAULT_MLFF_PRETRAINED_MODELS_DIR),
+    bundle_write_root: Path | str | None = None,
+    model_override_config: Path | str | None = None,
 ) -> list[Path]:
     """Write one local bundle for each selected training-unit/model
     pair.
 
     Parameters
     ----------
-    split_results : Path
+    split_results : Path or str
         Output root from data splitting. Read
         DEFAULT_TRAINING_UNITS_FILE in each selected domain directory.
         Dataset paths are resolved beneath this root, replacing the
@@ -212,19 +278,19 @@ def create_bundles_cli(
         per frame. None imposes no limit. Must be nonnegative. Zero-shot
         units in selected domains are always included, including when
         the limit is zero.
-    pretrained_model_dir : Path, optional
+    pretrained_model_dir : Path or str, optional
         Root containing MLFF family checkpoint files; defaults to
         DEFAULT_MLFF_PRETRAINED_MODELS_DIR. Weights are read and hashed,
         not downloaded. Relative paths use the current working
         directory.
-    bundle_write_root : Path or None, optional
+    bundle_write_root : Path, str, or None, optional
         Output root for bundle_directory's model/domain/bundle layout.
         None uses DEFAULT_BUNDLE_WRITE_ROOT. Relative paths use the
         current working directory. Each bundle is named bundle.json and
         has files=None and a complete MLFFSpec.file_layout; job submit
         later copies inputs into separate attempt directories using
         these saved filenames without consulting the spec builder again.
-    model_override_config : Path or None, optional
+    model_override_config : Path, str, or None, optional
         JSON or YAML mapping from MLFF family to variant to
         training_parameters and testing_parameters dictionaries. None
         uses spec builder defaults. Training overrides apply only to
@@ -263,8 +329,11 @@ def create_bundles_cli(
         raise ValueError("Specify at least one model family and variant.")
     for family, variant in model_keys:
         pretrained_model_defaults(family, variant)
-    overrides = _load_overrides(model_override_config, model_keys)
-    split_results = split_results.expanduser().resolve()
+    overrides = _load_overrides(
+        Path(model_override_config) if model_override_config is not None else None,
+        model_keys,
+    )
+    split_results = Path(split_results).expanduser().resolve()
     if not split_results.is_dir():
         raise ValueError(
             f"Split-results directory does not exist: {split_results}"
@@ -289,7 +358,12 @@ def create_bundles_cli(
             raise ValueError(
                 f"Expected a domain directory name, got {domain!r}."
             )
-        path = split_results / domain / DEFAULT_TRAINING_UNITS_FILE
+        domain_dir = split_results / domain
+        if not domain_dir.is_dir():
+            raise ValueError(
+                f"Requested domain directory does not exist: {domain}"
+            )
+        path = domain_dir / DEFAULT_TRAINING_UNITS_FILE
         for unit in load_training_units(path, verify_files=False):
             if unit.domain != domain:
                 raise ValueError(
@@ -315,6 +389,7 @@ def create_bundles_cli(
         raise ValueError(
             "No training units match the selected domains and atom limit."
         )
+    pretrained_dir = Path(pretrained_model_dir).expanduser().resolve()
     specs: dict[tuple[str, str, str], MLFFSpec] = {}
     bundles: dict[str, MLFFTrainBundle] = {}
     for unit_id in sorted(units):
@@ -327,9 +402,7 @@ def create_bundles_cli(
                 )
                 specs[key] = mlff_spec_builder_factory(family)(
                     variant=variant,
-                    pretrained_model_dir=(
-                        pretrained_model_dir.expanduser().resolve()
-                    ),
+                    pretrained_model_dir=pretrained_dir,
                     training_parameters=(
                         options.training_parameters
                         if unit.unit_type == "finetune"
@@ -342,7 +415,7 @@ def create_bundles_cli(
             # preparation later writes native configs at those paths.
             bundle = MLFFTrainBundle(training_unit=unit, mlff_spec=specs[key])
             bundles[str(bundle.mlff_train_bundle_id)] = bundle
-    root = bundle_root(bundle_write_root)
+    root = normalize_bundle_root(bundle_write_root)
     paths: list[Path] = []
     created = 0
     with store_lock(root):

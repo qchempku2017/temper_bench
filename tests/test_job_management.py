@@ -20,7 +20,7 @@ from temper.job_management.input_utils import (
     verify_dataset_and_model_hashes,
 )
 from temper.job_management.manager import JobManager
-from temper.job_management.paths import bundle_root
+from temper.job_management.paths import normalize_bundle_root
 from temper.utils.file_writing import store_lock
 from temper.job_management.records import JobRecord
 from temper.schemas.mlff_train_bundle import MLFFTrainBundle
@@ -619,7 +619,7 @@ def test_attempt_bundle_reference_survives_store_move(
     assert saved["relative_source_bundle_path"] == "../bundle.json"
     assert (root.parent / "bundle.json").exists()
     assert (root / "bundle.json").is_file()
-    moved = bundle_root(tmp_path / "moved")
+    moved = normalize_bundle_root(tmp_path / "moved")
     shutil.copytree(manager.store.root, moved)
     moved_root = moved / record.attempt_folder_name
     loaded = load_bundle(record, moved_root, require_packaged=True)
