@@ -1,4 +1,4 @@
-"""Command-line entry point for splitting configured TemPER domains."""
+"""Command-line entry point for splitting configured TEMPER domains."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING
 
-from monty.serialization import dumpfn, loadfn
+from ruamel.yaml import YAML
 
 if TYPE_CHECKING:
-    from temper.schemas.split import SplitConfig
+    from temper.schemas.split import SplitConfig, SplitGroup
+    from temper.schemas.train_unit import TrainingUnit
 
 from temper.utils.defaults import (
     DEFAULT_SPLIT_CONFIG_FILE,
@@ -20,6 +21,8 @@ from temper.utils.defaults import (
     DEFAULT_SPLIT_GROUPS_FILE,
     DEFAULT_TRAINING_UNITS_FILE,
 )
+from temper.utils.file_hashing import cache_dataset_hashes
+from temper.utils.file_writing import write_json_atomically
 from temper.logging import format_elapsed, progress_task
 
 logger = logging.getLogger(__name__)
@@ -38,7 +41,14 @@ def add_split_parser(subparsers: argparse._SubParsersAction) -> None:
         directory when executed.
     """
     split = subparsers.add_parser(
-        "split", help="Group and split local datasets (requires [preprocess])."
+        "split",
+        help="Group and split local datasets (requires [preprocess]).",
+        description=(
+            "Resolve configured domains, write a JSON reproduction"
+            " configuration beside the input config, partition each domain"
+            " into groups, split into train/validation/test sets, and export"
+            " .extxyz datasets and training-unit metadata."
+        ),
     )
     split.add_argument(
         "-c",
@@ -53,24 +63,63 @@ def add_split_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _load_split_config(config_file: Path) -> SplitConfig:
-    """Load and validate a JSON or YAML split configuration."""
+    """Load and validate a JSON or YAML split configuration.
+
+    Parameters
+    ----------
+    config_file : Path
+        Path to a ``.json``, ``.yaml``, or ``.yml`` file defining a
+        :class:`~temper.schemas.split.SplitConfig`. ``~`` is expanded before
+        reading.
+
+    Returns
+    -------
+    SplitConfig
+        Validated split configuration model.
+
+    Raises
+    ------
+    ValueError
+        If ``config_file`` does not have a supported JSON or YAML file
+        extension, or if its contents fail ``SplitConfig`` schema
+        validation.
+    OSError
+        If ``config_file`` cannot be read.
+    ruamel.yaml.YAMLError
+        If a YAML configuration file cannot be parsed.
+    """
     from temper.schemas.split import SplitConfig
 
+    config_file = Path(config_file).expanduser()
     if config_file.suffix.lower() not in {".json", ".yaml", ".yml"}:
         raise ValueError(
             f"Split configuration must be JSON or YAML, got {config_file}."
         )
     if config_file.suffix.lower() == ".json":
         return SplitConfig.from_json_file(config_file)
-    loaded = loadfn(config_file)
-    if isinstance(loaded, SplitConfig):
-        return loaded
+    loaded = YAML(typ="safe").load(config_file.read_text(encoding="utf-8"))
+    if loaded is None:
+        raise ValueError(
+            f"Split configuration file is empty: {config_file}."
+        )
     return SplitConfig.model_validate(loaded)
 
 
 def _reproduce_config_path(config_file: Path) -> Path:
     """Return the non-overwriting JSON reproduction path for
-    ``config_file``."""
+    ``config_file``.
+
+    Parameters
+    ----------
+    config_file : Path
+        Source split configuration file path.
+
+    Returns
+    -------
+    Path
+        Sibling path named ``<stem>_reproduce.json`` beside
+        ``config_file``.
+    """
     return config_file.with_name(f"{config_file.stem}_reproduce.json")
 
 
@@ -84,18 +133,28 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
     Parameters
     ----------
     config_file : Path or str, optional
-        JSON or YAML split configuration. Relative paths are resolved
-        from the working directory. Defaults to
+        JSON or YAML split configuration. ``~`` is expanded and relative paths
+        are resolved from the working directory. Defaults to
         DEFAULT_SPLIT_CONFIG_FILE. The command writes a reproduction
         configuration beside this file and exports datasets to the
         output directory specified in the configuration.
+
+    Raises
+    ------
+    ValueError
+        If ``config_file`` is invalid, domain resolution finds no valid
+        domains, or grouping/splitting validation fails.
+    OSError
+        If ``config_file`` or input dataset files cannot be read, or if
+        the reproduction configuration, intermediate JSON records, or
+        exported ``.extxyz`` datasets cannot be written.
     """
     from temper.grouping import partition_domain_into_groups
     from temper.splitting.split import split_grouped_domain
     from temper.splitting.io import write_all_sets_in_split_group_to_extxyz
 
     command_started_at = time.monotonic()
-    config_file = Path(config_file)
+    config_file = Path(config_file).expanduser()
     split_config = _load_split_config(config_file).resolve_domains()
     reproduce_path = _reproduce_config_path(config_file)
     split_config.to_json_file(reproduce_path)
@@ -139,10 +198,9 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
             root_path=root_path,
             metadata_file_name=DEFAULT_METADATA_FILE,
         )
-        dumpfn(
-            grouped_domains,
+        write_json_atomically(
             domain_output_path / DEFAULT_GROUPED_DOMAIN_FILE,
-            indent=2,
+            [item.to_dict() for item in grouped_domains],
         )
         logger.debug(
             "%s Persisted %d grouped-domain record(s) to %s.",
@@ -151,7 +209,7 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
             domain_output_path / DEFAULT_GROUPED_DOMAIN_FILE,
         )
         # Split groups into train, validation and test sets.
-        split_groups = []
+        split_groups: list[SplitGroup] = []
         for strategy_index, grouped_domain in enumerate(
             grouped_domains, start=1
         ):
@@ -160,15 +218,14 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
                 domain_context,
                 strategy_index,
                 len(grouped_domains),
-                getattr(grouped_domain, "grouping_strategy", grouped_domain),
+                grouped_domain.grouping_strategy,
             )
             split_groups.extend(
                 split_grouped_domain(grouped_domain, split_config)
             )
-        dumpfn(
-            split_groups,
+        write_json_atomically(
             domain_output_path / DEFAULT_SPLIT_GROUPS_FILE,
-            indent=2,
+            [item.to_dict() for item in split_groups],
         )
         logger.debug(
             "%s Persisted %d split-group record(s) to %s.",
@@ -177,28 +234,23 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
             domain_output_path / DEFAULT_SPLIT_GROUPS_FILE,
         )
         # Write train, val and test sets to files.
-        training_units = []
+        training_units: list[TrainingUnit] = []
         resolver = None
         logger.info(
             "%s Exporting split datasets for %d split group(s).",
             domain_context,
             len(split_groups),
         )
-        with progress_task(
+        # Groups can use each other's test sets during this domain export.
+        with cache_dataset_hashes(), progress_task(
             logger,
             f"Exporting split datasets for domain {domain!r}",
             total=len(split_groups),
             unit="split groups",
         ) as progress:
             for split_group in split_groups:
-                group_label = getattr(split_group, "group_name", None)
-                if group_label is None:
-                    group_label = str(split_group)
                 progress.update(
-                    detail=(
-                        f"group {group_label!r}, "
-                        f"repeat {getattr(split_group, 'repeat_id', '?')}"
-                    )
+                    detail=f"group {split_group.group_name!r}, repeat {split_group.repeat_id}"
                 )
                 training_units_local, resolver = (
                     write_all_sets_in_split_group_to_extxyz(
@@ -213,10 +265,9 @@ def split_cli(config_file: Path | str = DEFAULT_SPLIT_CONFIG_FILE) -> None:
                 )
                 training_units.extend(training_units_local)
                 progress.advance()
-        dumpfn(
-            training_units,
+        write_json_atomically(
             domain_output_path / DEFAULT_TRAINING_UNITS_FILE,
-            indent=2,
+            [item.to_dict() for item in training_units],
         )
         logger.info(
             "%s Completed domain with %d split group(s) and %d training "

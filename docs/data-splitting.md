@@ -10,15 +10,27 @@ Copy or adapt the complete [default configuration example](split_config.example.
 to `split_config.json`, then run:
 
 ```console
-python -m src.temper.entrypoints.main split
+temper_bench split
 ```
 
 The split subcommand accepts no individual split parameters. To use another JSON or
 YAML file, provide its path as the sole configuration selector:
 
 ```console
-python -m src.temper.entrypoints.main split --config-file configs/sse_llzo.yaml
+temper_bench split --config-file configs/sse_llzo.yaml
 ```
+
+**Before rerunning the command**, check `output_path`. Repeats within
+one run have distinct filenames and can share a folder. A later command
+can replace datasets with the same names and overwrite the reproduction
+file beside the configuration. To keep both runs, choose another output
+path and keep the earlier reproduction file. See [keeping a split for later use](#keeping-a-split-for-later-use).
+
+For NEP-89 fine-tuning, set `write_validation` to `true` and leave at
+least one frame for validation at every requested size. With 80 frames
+after setting aside the test set, training on 60 leaves 20 for validation.
+Using all 80 leaves no validation file, even with this option enabled.
+
 
 ### Logging and live progress
 
@@ -114,7 +126,7 @@ concrete `domains` used by the run as well as the resolved `seed`,
 `--config-file` to reuse the same domain scope and both per-repeat seed lists exactly:
 
 ```console
-python -m src.temper.entrypoints.main split \
+temper_bench split \
   --config-file split_config_reproduce.json
 ```
 
@@ -131,13 +143,13 @@ domain list captured by the earlier run instead.
 ## Public workflow
 
 ```python
-from src.temper.grouping import partition_domain_into_groups
-from src.temper.splitting import (
+from temper.grouping import partition_domain_into_groups
+from temper.splitting import (
     split_grouped_domain,
     write_all_sets_in_split_group_to_extxyz,
 )
-from src.temper.schemas.quests_adapter import QuestsAdapterConfig
-from src.temper.schemas.split import SplitConfig
+from temper.schemas.quests_adapter import QuestsAdapterConfig
+from temper.schemas.split import SplitConfig
 
 # Load one GroupedDomain for each grouping specification in metadata.json.
 grouped_domains = partition_domain_into_groups("sse_llzo", root_path="./data")
@@ -182,7 +194,7 @@ training_units, resolver = write_all_sets_in_split_group_to_extxyz(
 - `requested_train_ratios`: nested training sizes as fractions of the train+validation pool;
 - `max_train_size`: cap on the largest requested training set;
 - `train_val_split_method`: `random` or `quests`; and
-- `quests_adapter_config`: a [`QuestsAdapterConfig`](../src/temper/splitting/quests_adapter.py);
+- `quests_adapter_config`: a [`QuestsAdapterConfig`](../src/temper/schemas/quests_adapter.py);
 - `write_validation`: whether validation datasets are exported; and
 - `write_extra_tests`: whether configured cross-test datasets are exported.
 
@@ -191,23 +203,51 @@ Defaults are defined in [`src/temper/utils/defaults.py`](../src/temper/utils/def
 The [complete JSON example](split_config.example.json) lists every option with its
 built-in default when no environment overrides are set. JSON and YAML use the same
 field names and nesting. `numba_threads: null` selects the dynamic default of half the
-available CPU count, capped at 8; the reproduction file records the resulting value.
+available CPU count, capped at 8. The reproduction file records the resulting value.
+Unknown keys in `SplitConfig` and `quests_adapter_config` are errors. For
+example, a misspelling of `train_val_split_method` could otherwise leave
+you using the default method, QUESTS, when you intended random sampling.
 
 Constructing `SplitConfig` with a base `seed` deterministically derives two seed lists of length `split_repeats`: one for train+validation/test partitioning and one for train/validation selection. If `seed` is omitted or `None`, a nonnegative base seed is generated and stored in the model so the resulting configuration remains reproducible. Explicit seed lists always take precedence and are preserved exactly.
 
 ## What each split does
 
-For each repeat and each group, the implementation:
+TEMPER builds the ordered list of structures in each group and computes
+QUESTS descriptors once for the group. Both methods use these descriptors
+to report how the entropy of the training set changes with its size.
 
-1. builds the group's ordered [`FrameReference`](../src/temper/schemas/split.py:34) pool;
-2. randomly chooses `round(pool_size * test_ratio)` references for the group's test set using the corresponding `trainval_test_split_seeds` value;
-3. computes QUESTS descriptors for the whole group;
-4. selects the requested nested training prefixes from the remaining train+validation pool with the configured `random` or `quests` selector; and
-5. returns a [`SplitGroup`](../src/temper/schemas/split.py:318) containing the test references, one [`TrainValSplitTrajectory`](../src/temper/schemas/split.py:174), provenance, and any assigned extra test groups.
+1. For each repeat, set aside `round(pool_size * test_ratio)` randomly
+   selected frames for testing. At least one frame must remain on each
+   side of this division.
+2. Convert `requested_train_ratios` to numbers of frames in the remaining
+   pool. If the largest number exceeds `max_train_size`, scale all the
+   sizes down in proportion.
+3. Draw the first batch at random using the repeat's training seed. For
+   `random`, continue drawing at random. For `quests`, rank the remaining
+   frames by how much information each would add and select the best
+   candidates in each subsequent batch.
+4. Use the first requested number of selected frames for each training
+   set. For example, the 60-frame set contains all the frames of the
+   20-frame set. The remaining frames form the validation set in order.
 
-The test ratio must produce at least one test frame and at least one train+validation frame. Requested ratios are converted to integer sizes and reduced proportionally if their largest size would exceed `max_train_size`.
+The default batch size is the largest requested training size divided by
+40, rounded down, with a minimum of one. With a cap of 3,000 reached,
+QUESTS starts with at most 75 random frames even if the pool contains
+120,000 frames. The initial batch shrinks further when necessary so a
+two-frame or larger training set includes a ranked choice. A one-frame
+set is always random.
 
-At checkpoint index `i`, [`TrainValSplitTrajectory.get_train_set`](../src/temper/schemas/split.py:275) returns the prefix of `selected_frames` with `requested_train_sizes[i]` references. [`TrainValSplitTrajectory.get_val_set`](../src/temper/schemas/split.py:293) returns the remaining selected suffix followed by `additional_trainval_frames`. The trajectory therefore stores the entire train+validation inventory by reference, while its training sets are nested prefixes.
+For older runs, inspect the first `entropy_profile.points` entry under
+`train_val_split_trajectory` in `split_groups.json`. Its `training_size`
+gives the initial random count. Any requested size at or below that count
+was selected entirely at random. The change in batch sizes can change
+which frames are selected even if you reuse an old seed.
+
+Each [`SplitGroup`](../src/temper/schemas/split.py) records its test references,
+extra test groups and a `TrainValSplitTrajectory`. At size index `i`,
+`get_train_set(i)` returns the first `requested_train_sizes[i]` entries in
+`selected_frames`. `get_val_set(i)` returns the rest of `selected_frames`
+followed by `additional_trainval_frames`.
 
 ## Persistence and reconstruction
 
@@ -224,7 +264,7 @@ restored_split_groups = loadfn("split_groups.json")
 reconstructs them as `Path` values. The CLI also accepts a plain JSON/YAML mapping
 without Monty's `@module` and `@class` metadata.
 
-A [`FrameReferenceResolver`](../src/temper/splitting/io.py:87) resolves each reference as `root_path / domain / filename`, protects against traversal outside that location, reads each source file at most once per resolver lifetime, and validates energy and forces. Treat frames returned through its cache as read-only.
+A [`FrameReferenceResolver`](../src/temper/splitting/io.py) resolves each reference as `root_path / domain / filename`, protects against traversal outside that location, reads each source file at most once per resolver lifetime, and validates energy and forces. Treat frames returned through its cache as read-only.
 
 Persisted `SplitGroup` records include a deterministic UUIDv5 `split_id`. It is
 derived from the materialized split definition rather than randomly generated.
@@ -232,11 +272,11 @@ The ID is stored and verified once when loaded, so ordinary access does not
 rehash the frame-reference collections. Validated reassignment of a split field
 regenerates it; the derived entropy profile is excluded from identity.
 
-The lower-level reconstruction helpers are [`load_frames_from_references`](../src/temper/splitting/io.py:283), [`load_frames_test`](../src/temper/splitting/io.py:335), and [`load_frames_train_validation`](../src/temper/splitting/io.py:379). They preserve reference order and return both reconstructed frames and the resolver used.
+The lower-level reconstruction helpers are [`load_frames_from_references`](../src/temper/splitting/io.py), [`load_frames_test`](../src/temper/splitting/io.py), and [`load_frames_train_validation`](../src/temper/splitting/io.py). They preserve reference order and return both reconstructed frames and the resolver used.
 
 ## Export
 
-[`write_all_sets_in_split_group_to_extxyz`](../src/temper/splitting/io.py:608) reconstructs and writes every requested training checkpoint plus the group's own test set. It returns the fine-tuning [`TrainingUnit`](../src/temper/schemas/train_unit.py:9) records in checkpoint order, one zero-shot unit by default, and the reusable resolver.
+[`write_all_sets_in_split_group_to_extxyz`](../src/temper/splitting/io.py) reconstructs and writes every requested training checkpoint plus the group's own test set. It returns the fine-tuning [`TrainingUnit`](../src/temper/schemas/train_unit.py) records in checkpoint order, one zero-shot unit by default, and the reusable resolver.
 
 - Exported names are deterministic and include domain, grouping strategy, group, method, role, frame count, and repeat ID.
 - Dataset files are written under `output_path / split_group.domain`; writes atomically replace existing generated files.
@@ -251,71 +291,36 @@ The lower-level reconstruction helpers are [`load_frames_from_references`](../sr
 - Each newly exported unit records its parent `split_id` and stores a deterministic UUIDv5 `training_unit_id`. `train_n_frames` is identity-defining, while the other derived counters and `root_path` are excluded from identity.
 - The identity schema is `temper.training-unit.v1`. `train_set` and `train_n_frames` distinguish fine-tuning and zero-shot units. Unit construction hashes the exported files before finalizing identity; checksums are included from the start. Shared datasets are hashed once per export operation.
 
-Keep the exported split datasets unchanged at their original locations for as long
-as you need to analyze MLFF results. Retaining these files is the user's
-responsibility. Result loading reads their ground-truth labels directly and checks
-their saved checksums; TEMPER does not create a separate reference-data archive.
-See [Result loading](results-loading.md).
+## Keeping a split for later use
+
+Keep every exported training, validation and test `.extxyz` file unchanged
+at its recorded path. TEMPER records a SHA-256 checksum of the entire file.
+Even a formatting change can cause a mismatch. If a file is missing or has
+changed, restore the exact original to use that experiment again. TEMPER
+keeps no separate archive of reference labels.
+
+Suppose a new DFT calculation corrects one copper structure's energy. It
+might appear in training in one repeat and testing in another. Editing one
+export would leave contradictory labels for the same structure.
+
+1. Correct the original copper domain data.
+2. Repeat grouping and splitting for the whole copper domain.
+3. Create bundles from that split and rerun the domain's training, evaluation
+   and metrics. Other domains can keep their existing results.
+
+For a change to a training parameter, [reuse the unchanged split](mlff-bundles.md#model-parameter-overrides).
+To calculate another metric, [use the existing predictions](results-loading.md#force-errors-on-held-out-data).
+
+`temper.schemas.load_training_units(path)` verifies shared files once within
+that call. `verify_files=False` allows inspection without the originals.
+It preserves the recorded checksums and cannot establish whether the files
+are unchanged. See [input checks for jobs](remote-jobs.md#keeping-job-inputs-reproducible).
 
 ## QUESTS backend
 
-QUESTS is a required dependency of this project and provides descriptor and entropy calculations for both supported selection paths. [`QuestsAdapterConfig`](../src/temper/splitting/quests_adapter.py:39) controls descriptor settings, entropy settings, CPU thread count, and backend routing.
+QUESTS and Numba are installed via the `preprocess` extra (`python -m pip install ".[preprocess]"`). QUESTS provides descriptor and entropy calculations for both supported selection paths. [`QuestsAdapterConfig`](../src/temper/schemas/quests_adapter.py) controls descriptor settings, entropy settings, CPU thread count, and backend routing.
 
-The base installation does not install PyTorch. Because ordinary pip dependency
-metadata cannot select a hardware-specific PyTorch package index, install a
-compatible PyTorch build before TEMPER. Use the official
-[PyTorch installation selector](https://pytorch.org/get-started/locally/) to
-choose a CUDA build compatible with an NVIDIA GPU and driver, or a supported
-ROCm build for an AMD GPU. Then verify the installation:
-
-```console
-python -c "import torch; print(torch.__version__, torch.version.cuda, torch.version.hip, torch.cuda.is_available())"
-python -m pip install .
-```
-
-The final value printed by the first command must be `True`, but that is only an
-availability check. It confirms device discovery and does not prove that the
-installed PyTorch build contains kernels for the GPU architecture.
-Force a small kernel launch as a smoke test:
-
-```console
-python -c "import torch; x = torch.ones(1, device='cuda'); print((x + 1).cpu())"
-```
-
-On NVIDIA systems, inspect both the device capability and the architectures in
-the installed PyTorch build:
-
-```console
-python -c "import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0), torch.cuda.get_arch_list())"
-```
-
-PyTorch's ROCm build intentionally uses the `torch.cuda` API and `cuda` device
-spelling too.
-
-Do not assume that `pip install torch` detects the GPU. As documented in the
-[PyTorch 2.13 release notes](https://pytorch.org/blog/pytorch-2-13-release-blog/),
-the default PyPI build on Linux and Windows uses CUDA 13.0. CUDA 13
-[does not support Maxwell, Pascal, or Volta](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html#deprecated-architectures);
-these GPUs need a compatible CUDA 12.x build (PyTorch 2.13 provides CUDA 12.6).
-AMD GPUs need an appropriate ROCm build. Consult the selector whenever
-installing because the default and compatibility matrix can change between
-PyTorch releases.
-
-A V100 is a Volta GPU with compute capability 7.0. An incompatible PyTorch
-build can therefore report `torch.cuda.is_available() == True` but fail at the
-first real operation with `CUDA error: no kernel image is available for
-execution on the device`.
-
-If the default PyPI PyTorch build is known to be suitable, the optional `gpu`
-extra is a convenience:
-
-```console
-python -m pip install ".[gpu]"
-```
-
-For an installed distribution, use
-`python -m pip install "temper-bench[gpu]"`. The extra installs the default
-`torch` package but cannot choose a custom CUDA or ROCm package index.
+For optional GPU-accelerated entropy calculations, install a PyTorch build matching your GPU architecture and driver before installing TEMPER (descriptor calculation always runs on CPU). See [Optional GPU support](../README.md#optional-gpu-support) for the installation order, kernel-launch smoke test, and CUDA/ROCm compatibility guidance.
 
 The `device` option controls routing:
 
@@ -406,13 +411,4 @@ their stored values.
 
 ## Cross-test assignments
 
-`TrainingUnit` construction automatically hashes every referenced dataset when
-hashes are absent or empty, so exported records already contain their checksums.
-Normal loading verifies supplied hashes; an edited file requires explicitly
-rebuilding the unit instead of silently reusing its old identity. For a JSON list,
-use `temper.schemas.load_training_units(path)` to hash shared test datasets once
-within that load. `verify_files=False` preserves recorded hashes without reading
-source files; it also leaves missing hashes absent. See [Remote jobs](remote-jobs.md#input-identity-and-refreshing-bundles)
-for legacy conversion, copying and submission rules.
-
-Each split result records `extra_tested_groups`. If the input grouped domain has `specify_cross_tests`, the splitter uses that explicit mapping regardless of `add_extra_cross_tests`, after removing each source group's self-reference and deduplicating its targets. Otherwise, when `add_extra_cross_tests` is `True`, every group is assigned every other group as an extra test group; when it is `False`, no extra cross tests are assigned. The automatically generated other-group target ordering is not guaranteed because it is derived from sets. Extra group datasets remain separate from `SplitGroup.test_set` and are reconstructed for export through `extra_tested_groups`. See [Data format and grouping](raw-data-format.md#implemented-cross-test-behavior) for the metadata details.
+Each split result records `extra_tested_groups`. If the input grouped domain has `specify_cross_tests`, the splitter uses that explicit mapping regardless of `add_extra_cross_tests`, after removing each source group's self-reference and deduplicating its targets. Otherwise, when `add_extra_cross_tests` is `True`, every group is assigned every other group as an extra test group (sorted alphabetically); when it is `False`, no extra cross tests are assigned. Extra group datasets remain separate from `SplitGroup.test_set` and are reconstructed for export through `extra_tested_groups`. See [Data format and grouping](raw-data-format.md#implemented-cross-test-behavior) for the metadata details.

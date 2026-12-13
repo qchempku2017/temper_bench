@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -193,30 +194,37 @@ def test_split_cli_loads_config_and_writes_exact_reproduction(
     split_configs = []
     export_calls: list[tuple] = []
     returned_resolvers: list[object] = []
-    artifact_dumps: list[tuple[object, Path]] = []
-    actual_dumpfn = entrypoint.dumpfn
     reproduce_path = tmp_path / "custom_reproduce.json"
+
+    class _StubRecord:
+        """Supply the fields used for progress messages and serialized output."""
+
+        grouping_strategy: str = "all"
+        group_name: str = "example"
+        repeat_id: int = 0
+
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def to_dict(self) -> str:
+            return self.value
+
+        def __eq__(self, other: object) -> bool:
+            return self.value == other
 
     def partition(domain, root_path, metadata_file_name):
         partition_calls.append((domain, root_path, metadata_file_name))
-        return ["grouped-domain"]
+        return [_StubRecord("grouped-domain")]
 
     def split(grouped_domain, config):
         split_configs.append(config)
-        return ["split-group-1", "split-group-2"]
+        return [_StubRecord("split-group-1"), _StubRecord("split-group-2")]
 
     def export(split_group, root_path, output_path, **kwargs):
         export_calls.append((split_group, root_path, output_path, kwargs))
         returned_resolver = object()
         returned_resolvers.append(returned_resolver)
-        return ["training-unit"], returned_resolver
-
-    def record_dump(obj, path, indent):
-        path = Path(path)
-        if path == reproduce_path:
-            actual_dumpfn(obj, path, indent=indent)
-        else:
-            artifact_dumps.append((obj, path))
+        return [_StubRecord("training-unit")], returned_resolver
 
     monkeypatch.setattr(
         "temper.grouping.partition_domain_into_groups", partition
@@ -225,7 +233,6 @@ def test_split_cli_loads_config_and_writes_exact_reproduction(
     monkeypatch.setattr(
         "temper.splitting.io.write_all_sets_in_split_group_to_extxyz", export
     )
-    monkeypatch.setattr(entrypoint, "dumpfn", record_dump)
 
     with caplog.at_level(logging.DEBUG, logger="temper.entrypoints.split"):
         assert entrypoint.split_cli(config_file) is None
@@ -248,14 +255,34 @@ def test_split_cli_loads_config_and_writes_exact_reproduction(
     assert export_calls[1][3]["resolver"] is returned_resolvers[0]
     assert export_calls[2][3]["resolver"] is None
     assert export_calls[3][3]["resolver"] is returned_resolvers[2]
-    assert [path for _, path in artifact_dumps] == [
-        output_root / "ignored" / "grouped_domains.json",
-        output_root / "ignored" / "split_groups.json",
-        output_root / "ignored" / "training_units.json",
-        output_root / "selected" / "grouped_domains.json",
-        output_root / "selected" / "split_groups.json",
-        output_root / "selected" / "training_units.json",
+    expected_artifacts = [
+        (output_root / "ignored" / "grouped_domains.json", ["grouped-domain"]),
+        (
+            output_root / "ignored" / "split_groups.json",
+            ["split-group-1", "split-group-2"],
+        ),
+        (
+            output_root / "ignored" / "training_units.json",
+            ["training-unit", "training-unit"],
+        ),
+        (
+            output_root / "selected" / "grouped_domains.json",
+            ["grouped-domain"],
+        ),
+        (
+            output_root / "selected" / "split_groups.json",
+            ["split-group-1", "split-group-2"],
+        ),
+        (
+            output_root / "selected" / "training_units.json",
+            ["training-unit", "training-unit"],
+        ),
     ]
+    for artifact_path, expected_payload in expected_artifacts:
+        assert artifact_path.is_file()
+        assert json.loads(artifact_path.read_text(encoding="utf-8")) == (
+            expected_payload
+        )
 
     from temper.schemas.split import SplitConfig
 
