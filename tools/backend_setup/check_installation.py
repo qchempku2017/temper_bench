@@ -57,7 +57,9 @@ def main() -> None:
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     models = json.loads(
-        (here.parents[1] / "docs/deployment/pretrained-models.json").read_text()
+        (
+            here.parents[1] / "docs/deployment/pretrained-models.json"
+        ).read_text(encoding="utf-8")
     )
     with args.checkpoint.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -137,12 +139,14 @@ def main() -> None:
     executable = {
         "mace": "mace_run_train",
         "nep89": "gpumd",
+        "sevennet": "sevenn",
         "dpa4": "dp",
         "dpa4c": "dp",
     }.get(args.family)
     if executable and shutil.which(executable) is None:
         raise ValueError(f"Required executable is not on PATH: {executable}.")
     subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(
             {
@@ -155,7 +159,8 @@ def main() -> None:
             },
             indent=2,
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
 
 

@@ -10,27 +10,53 @@ preserved compatibility patches.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 from importlib.metadata import distributions
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 
 
-def main() -> None:
+def _normalize_name(name: str) -> str:
+    """Normalize a Python distribution name according to PEP 503.
+
+    Parameters
+    ----------
+    name : str
+        Raw distribution name from package metadata.
+
+    Returns
+    -------
+    str
+        Lowercase distribution name with runs of ``-``, ``_``, and ``.``
+        collapsed to a single ``-``.
+    """
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def main(output: Path | None = None) -> None:
     """Write package versions and modified backend Python source hashes.
 
-    The output path is the first command-line argument and resolves
-    against the current working directory. Missing RECORD hashes are
-    reported as unverified; they are never interpreted as evidence of an
-    unmodified build.
+    Parameters
+    ----------
+    output : Path or None, optional
+        Output JSON path. When ``None``, parses the positional ``output``
+        path from command-line arguments via ``argparse``, resolved
+        against the current working directory. Missing ``RECORD``
+        metadata or missing hashes are reported as unverified, and
+        missing Python files referenced in ``RECORD`` are reported
+        separately; neither is interpreted as evidence of an unmodified
+        build.
 
     Raises
     ------
     OSError
-        If installed source files or the output path cannot be accessed.
+        If readable installed source files or the output path cannot be
+        accessed.
     """
     selected = {
         "mace-torch",
@@ -43,16 +69,23 @@ def main() -> None:
     }
     records: dict[str, object] = {"python": sys.version, "prefix": sys.prefix}
     versions: dict[str, str] = {}
+    seen_normalized: set[str] = set()
     changes: dict[str, str] = {}
     unverified: list[str] = []
+    missing: list[str] = []
     for package in distributions():
         name = package.metadata["Name"]
-        if name in versions:
+        normalized = _normalize_name(name)
+        if normalized in seen_normalized:
             continue  # First distribution wins in an environment overlay.
+        seen_normalized.add(normalized)
         versions[name] = package.version
-        if name.lower() not in selected:
+        if normalized not in selected:
             continue
-        for entry in package.files or []:
+        if package.files is None:
+            unverified.append(f"{name}:RECORD")
+            continue
+        for entry in package.files:
             if entry.suffix != ".py":
                 continue
             path = Path(package.locate_file(entry))
@@ -60,7 +93,11 @@ def main() -> None:
             if not entry.hash or entry.hash.mode != "sha256":
                 unverified.append(key)
                 continue
-            digest = hashlib.sha256(path.read_bytes()).digest()
+            try:
+                digest = hashlib.sha256(path.read_bytes()).digest()
+            except FileNotFoundError:
+                missing.append(key)
+                continue
             if (
                 base64.urlsafe_b64encode(digest).decode().rstrip("=")
                 != entry.hash.value
@@ -70,14 +107,28 @@ def main() -> None:
         packages=versions,
         modified_python_files=changes,
         unverified_python_files=unverified,
+        missing_python_files=missing,
     )
     gpumd = shutil.which("gpumd")
     if gpumd:
+        with Path(gpumd).open("rb") as stream:
+            gpumd_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         records["gpumd"] = {
             "path": gpumd,
-            "sha256": hashlib.sha256(Path(gpumd).read_bytes()).hexdigest(),
+            "sha256": gpumd_hash,
         }
-    Path(sys.argv[1]).write_text(
+    if output is None:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "output",
+            type=Path,
+            help="Path to the output JSON file for the environment audit.",
+        )
+        target = parser.parse_args().output
+    else:
+        target = output
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
         json.dumps(records, indent=2) + "\n", encoding="utf-8"
     )
 

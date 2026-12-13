@@ -79,3 +79,48 @@ def test_installation_selects_matching_variant(
         assert report["checkpoint"] == expected
         assert report["gpu_functional_test"] == "not performed"
         assert calls == [[sys.executable, "-m", "pip", "check"]]
+
+
+def test_audit_environment_normalizes_names_and_reports_missing_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normalize distribution names via PEP 503 and report missing RECORD/files."""
+    from types import SimpleNamespace
+
+    source = Path(__file__).parents[1] / "tools/backend_setup/audit_environment.py"
+    spec = importlib.util.spec_from_file_location("audit_env", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class MissingEntry:
+        suffix = ".py"
+        hash = SimpleNamespace(mode="sha256", value="abc")
+
+        def __str__(self) -> str:
+            return "mace/missing.py"
+
+    dist_with_missing_file = SimpleNamespace(
+        metadata={"Name": "MACE_Torch"},
+        version="0.3.16",
+        files=[MissingEntry()],
+        locate_file=lambda entry: tmp_path / str(entry),
+    )
+    dist_without_record = SimpleNamespace(
+        metadata={"Name": "DeepMD_Kit"},
+        version="3.2.0",
+        files=None,
+        locate_file=lambda entry: tmp_path / str(entry),
+    )
+    monkeypatch.setattr(
+        module,
+        "distributions",
+        lambda: [dist_with_missing_file, dist_without_record],
+    )
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    output = tmp_path / "nested" / "audit.json"
+    module.main(output)
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["packages"] == {"MACE_Torch": "0.3.16", "DeepMD_Kit": "3.2.0"}
+    assert report["missing_python_files"] == ["MACE_Torch:mace/missing.py"]
+    assert report["unverified_python_files"] == ["DeepMD_Kit:RECORD"]

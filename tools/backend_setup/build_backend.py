@@ -14,11 +14,34 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 from urllib.request import urlopen
+
+
+def _sha256(path: Path) -> str:
+    """Compute the hexadecimal SHA-256 digest of a file using streaming I/O.
+
+    Parameters
+    ----------
+    path : Path
+        File to hash.
+
+    Returns
+    -------
+    str
+        Lowercase 64-character SHA-256 hexadecimal digest.
+
+    Raises
+    ------
+    OSError
+        If ``path`` cannot be opened or read.
+    """
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def main() -> None:
@@ -34,6 +57,9 @@ def main() -> None:
     ValueError
         If the source archive checksum differs from the recorded
         upstream hash.
+    RuntimeError
+        If the patched version marker cannot be updated or the build
+        does not emit exactly one expected wheel.
     subprocess.CalledProcessError
         If the patch does not apply exactly or isolated wheel building
         fails.
@@ -41,9 +67,21 @@ def main() -> None:
         If downloading, reading source or writing output fails.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("mace-torch", "mattersim"))
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--archive", type=Path)
+    parser.add_argument(
+        "backend",
+        choices=("mace-torch", "mattersim"),
+        help="Backend package to patch and build.",
+    )
+    parser.add_argument(
+        "output",
+        type=Path,
+        help="Destination directory for the built wheel and provenance JSON.",
+    )
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        help="Optional pre-downloaded upstream source tarball.",
+    )
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     artifacts = json.loads(
@@ -57,9 +95,12 @@ def main() -> None:
         archive = args.archive
         if archive is None:
             archive = root / "source.tar.gz"
-            with urlopen(artifact["url"], timeout=120) as response:
-                archive.write_bytes(response.read())
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with (
+                urlopen(artifact["url"], timeout=120) as response,
+                archive.open("wb") as destination,
+            ):
+                shutil.copyfileobj(response, destination)
+        digest = _sha256(archive)
         if digest != artifact["sha256"]:
             raise ValueError("Upstream archive SHA256 mismatch.")
         with tarfile.open(archive) as stream:
@@ -87,15 +128,22 @@ def main() -> None:
         env = dict(os.environ)
         if args.backend == "mace-torch":
             version_file = source / "mace" / "__version__.py"
-            version_file.write_text(
-                version_file.read_text().replace(
-                    '"0.3.16"', f'"{patched_version}"'
-                )
+            original_version_text = version_file.read_text(encoding="utf-8")
+            target_version = f'"{artifact["version"]}"'
+            updated_version_text = original_version_text.replace(
+                target_version, f'"{patched_version}"'
             )
+            if updated_version_text == original_version_text:
+                raise RuntimeError(
+                    f"Could not replace {target_version} in {version_file}."
+                )
+            version_file.write_text(updated_version_text, encoding="utf-8")
         else:
             env["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MATTERSIM"] = (
                 patched_version
             )
+        wheel_dir = root / "dist"
+        wheel_dir.mkdir()
         subprocess.run(
             [
                 sys.executable,
@@ -103,28 +151,30 @@ def main() -> None:
                 "build",
                 "--wheel",
                 "--outdir",
-                str(output),
+                str(wheel_dir),
             ],
             cwd=source,
             env=env,
             check=True,
         )
         wheels = list(
-            output.glob(
+            wheel_dir.glob(
                 f"{args.backend.replace('-', '_')}-{patched_version}-*.whl"
             )
         )
         if len(wheels) != 1:
             raise RuntimeError("Expected one versioned backend wheel.")
+        wheel_path = output / wheels[0].name
+        shutil.move(str(wheels[0]), str(wheel_path))
         record = {
             **artifact,
             "patched_version": patched_version,
-            "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
-            "wheel_sha256": hashlib.sha256(wheels[0].read_bytes()).hexdigest(),
-            "wheel": wheels[0].name,
+            "patch_sha256": _sha256(patch),
+            "wheel_sha256": _sha256(wheel_path),
+            "wheel": wheel_path.name,
         }
         (output / f"{args.backend}-build.json").write_text(
-            json.dumps(record, indent=2) + "\n"
+            json.dumps(record, indent=2) + "\n", encoding="utf-8"
         )
 
 
