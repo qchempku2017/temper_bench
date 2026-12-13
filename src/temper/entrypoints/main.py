@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import logging
-from typing import Sequence
 
 from temper.logging import (
     LOG_LEVEL_NAMES,
@@ -21,16 +21,17 @@ logger = logging.getLogger("temper.entrypoints.main")
 
 
 def main_parser() -> argparse.ArgumentParser:
-    """TEMPER bench main CLI options and arguments parser.
+    """Build the top-level TEMPER command-line argument parser.
 
     Returns
     -------
-    ArgumentParser
-        TEMPER bench main CLI options and arguments parser.
+    argparse.ArgumentParser
+        Parser configured with global logging and progress options and
+        all registered TEMPER subcommands.
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Temper bench: benchmarking tool for evaluating the performance of"
+            "TEMPER: benchmarking tool for evaluating the performance of"
             " fine-tuning on machine-learned force fields."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -85,15 +86,17 @@ def main_parser() -> argparse.ArgumentParser:
         title="Valid subcommands", dest="command"
     )
 
-    from temper.entrypoints.job import add_job_parser
+    from temper.entrypoints.compute_metrics import add_compute_metrics_parser
     from temper.entrypoints.create_bundles import add_create_bundles_parser
+    from temper.entrypoints.job import add_job_parser
     from temper.entrypoints.run_pipeline import add_run_pipeline_parser
     from temper.entrypoints.split import add_split_parser
 
     add_split_parser(subparsers)
+    add_create_bundles_parser(subparsers)
     add_run_pipeline_parser(subparsers)
     add_job_parser(subparsers)
-    add_create_bundles_parser(subparsers)
+    add_compute_metrics_parser(subparsers)
 
     return parser
 
@@ -141,6 +144,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                 bundle_write_root=args.bundle_write_root,
                 model_override_config=args.model_override_config,
             )
+            sysexit = 0
+        elif args.command == "compute_metrics":
+            from temper.entrypoints.compute_metrics import compute_metrics_cli
+
+            count = compute_metrics_cli(
+                args.bundle_root,
+                args.output,
+                cutoff_angstrom=args.cutoff_angstrom,
+                minimum_vacuum_angstrom=args.minimum_vacuum_angstrom,
+            )
+            logger.info("Wrote %d metric record(s) to %s.", count, args.output)
             sysexit = 0
         elif args.command == "job":
             from temper.entrypoints.job import job_cli
