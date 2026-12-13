@@ -15,7 +15,6 @@ import tarfile
 from types import SimpleNamespace
 
 import pytest
-from ruamel.yaml import YAML
 
 from temper.job_management.errors import SubmissionRejected
 from temper.job_management.schemas.resources import (
@@ -75,7 +74,9 @@ def test_deepmd_legacy_normalization(
 @pytest.mark.parametrize("extended", [False, True])
 def test_native_archive_upload(tmp_path: Path, extended: bool) -> None:
     """Exercise real archive IO with spaces, dot components and long paths."""
-    from temper.job_management.dispatcher import _VerifiedContext
+    pytest.importorskip("dpdispatcher")
+    dispatcher = pytest.importorskip("temper.job_management.dispatcher")
+    _VerifiedContext = dispatcher._VerifiedContext
 
     if extended and os.name != "nt":
         pytest.skip("Native Windows prefix test")
@@ -171,8 +172,10 @@ def test_deepmd_rejects_presets_and_invalid_type_map(
 def test_explicit_slurm_resources() -> None:
     """Generate a single unambiguous task and CPU request; reject
     duplicates."""
-    from dpdispatcher import Resources
-    from temper.job_management.dispatcher import _ExplicitSlurm
+    Resources = pytest.importorskip("dpdispatcher").Resources
+    _ExplicitSlurm = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    )._ExplicitSlurm
 
     profile = dict(
         name="test",
@@ -241,7 +244,10 @@ def test_slurm_preflight_legacy_key() -> None:
 )
 def test_scheduler_receipts(tmp_path: Path, code: int, output: str) -> None:
     """Retain diagnostics and distinguish rejection, empty receipts and IDs."""
-    from temper.job_management.dispatcher import DispatcherBackend
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
 
     backend = object.__new__(DispatcherBackend)
     files = {
@@ -283,7 +289,10 @@ def test_scheduler_client_failure_can_be_uncertain(
 ) -> None:
     """A nonzero client exit alone cannot prove the scheduler rejected a
     job."""
-    from temper.job_management.dispatcher import DispatcherBackend
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
 
     backend = object.__new__(DispatcherBackend)
     files = {
@@ -372,7 +381,10 @@ def test_native_download_paths(
 ) -> None:
     """Download through native paths and verify bytes before atomic
     replacement."""
-    from temper.job_management.dispatcher import DispatcherBackend
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
 
     if extended and os.name != "nt":
         pytest.skip("Native Windows prefix test")
@@ -418,8 +430,8 @@ def test_native_download_paths(
 
 def test_pbs_resource_header() -> None:
     """Keep PBS node, CPU and GPU semantics independent of Slurm fields."""
-    from dpdispatcher import Resources
-    from dpdispatcher.machines.pbs import PBS
+    Resources = pytest.importorskip("dpdispatcher").Resources
+    PBS = pytest.importorskip("dpdispatcher.machines.pbs").PBS
 
     machine = object.__new__(PBS)
     job = SimpleNamespace(
@@ -448,7 +460,10 @@ def test_pbs_resource_header() -> None:
 def test_missing_receipt_reconciles_scheduler(tmp_path: Path) -> None:
     """Find a lost Slurm receipt by its unique working directory, never
     retry."""
-    from temper.job_management.dispatcher import DispatcherBackend
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
 
     backend = object.__new__(DispatcherBackend)
 
@@ -478,7 +493,10 @@ def test_missing_receipt_reconciles_scheduler(tmp_path: Path) -> None:
 
 def test_network_interruption_is_not_scheduler_rejection() -> None:
     """A missing command response stays uncertain and executes only once."""
-    from temper.job_management.dispatcher import DispatcherBackend
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
 
     backend = object.__new__(DispatcherBackend)
     backend.profile = SimpleNamespace(backend="Slurm", slurm_preflight=False)
@@ -503,3 +521,323 @@ def test_network_interruption_is_not_scheduler_rejection() -> None:
     with pytest.raises(ConnectionError):
         backend.submit()
     assert len(calls) == 1
+
+
+def test_is_selected_for_download_ignores_unselected_colons() -> None:
+    """Ignore unselected remote names with colons while rejecting traversal."""
+    from temper.job_management.download_utils import is_selected_for_download
+
+    assert not is_selected_for_download(
+        "2026-01-01T00:00:00.log", ["results.json", "stderr.log"]
+    )
+    assert not is_selected_for_download(
+        "logs/run:01:02.txt", ["results.json", "stderr.log"]
+    )
+    assert is_selected_for_download(
+        "results.json", ["results.json", "stderr.log"]
+    )
+    with pytest.raises(ValueError, match="Unsafe"):
+        is_selected_for_download("../outside.log", ["results.json"])
+    with pytest.raises(ValueError, match="Unsafe"):
+        is_selected_for_download("bad:name.log", ["bad:name.log"])
+
+
+def test_bohrium_recover_rejects_unlaunched_draft_and_confirms_launched() -> (
+    None
+):
+    """Do not treat an unlaunched Bohrium upload draft as submitted."""
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
+
+    for detail, expected in (
+        ({}, False),
+        ({"status": None}, False),
+        ({"status": "pending"}, False),
+        ({"status": 1, "exitCode": 0}, True),
+    ):
+        backend = object.__new__(DispatcherBackend)
+        backend.profile = SimpleNamespace(backend="Bohrium")
+        backend._job = SimpleNamespace(job_id=42)
+        backend.record = SimpleNamespace(
+            submission_status="uncertain",
+            dispatcher={"cloud_create_intent": True, "job_id": 42},
+            observation={},
+        )
+        backend.submission = SimpleNamespace(
+            machine=SimpleNamespace(
+                job=SimpleNamespace(detail=lambda job_id, d=detail: d)
+            )
+        )
+        snapshots: list[int] = []
+        backend._snapshot = lambda: snapshots.append(1)
+        assert backend.recover() is expected
+        assert bool(snapshots) is expected
+
+
+def test_slurm_find_scheduler_job_subtracts_one_day_for_timezone_boundary() -> (
+    None
+):
+    """Query sacct starting one day before UTC created_at to cover local timezones."""
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
+
+    backend = object.__new__(DispatcherBackend)
+    backend.profile = SimpleNamespace(backend="Slurm")
+    backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=SimpleNamespace(remote_root="/scratch/temper_tz")
+        )
+    )
+    backend.record = SimpleNamespace(created_at="2026-10-27T00:00:00Z")
+    commands: list[str] = []
+
+    def run_cmd(command: str) -> str:
+        commands.append(command)
+        return "789|/scratch/temper_tz\n" if "sacct" in command else ""
+
+    backend._command = run_cmd
+    assert backend._find_scheduler_job() == "789"
+    assert any("--starttime=2026-10-26" in cmd for cmd in commands)
+
+
+def test_slurm_preflight_transient_error_and_atomic_status(
+    tmp_path: Path,
+) -> None:
+    """Classify transient preflight errors as retryable and write status atomically."""
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
+
+    for diagnostic in (
+        "Socket timed out on send/recv",
+        "Unable to contact slurm controller",
+    ):
+        backend = object.__new__(DispatcherBackend)
+        files = {
+            ".temper-preflight.status": "1",
+            ".temper-preflight.stdout": "",
+            ".temper-preflight.stderr": diagnostic,
+        }
+        backend.submission = SimpleNamespace(
+            machine=SimpleNamespace(
+                context=SimpleNamespace(read_file=files.__getitem__)
+            )
+        )
+        backend.root = tmp_path
+        backend.record = SimpleNamespace(dispatcher={})
+        backend._checkpoint = lambda: None
+        with pytest.raises(RuntimeError) as error:
+            backend._read_submission_result("preflight")
+        assert not isinstance(error.value, SubmissionRejected)
+
+    rejected_backend = object.__new__(DispatcherBackend)
+    rejected_files = {
+        ".temper-preflight.status": "1",
+        ".temper-preflight.stdout": "",
+        ".temper-preflight.stderr": "sbatch: error: Invalid partition name specified",
+    }
+    rejected_backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=SimpleNamespace(read_file=rejected_files.__getitem__)
+        )
+    )
+    rejected_backend.root = tmp_path
+    rejected_backend.record = SimpleNamespace(dispatcher={})
+    rejected_backend._checkpoint = lambda: None
+    with pytest.raises(SubmissionRejected):
+        rejected_backend._read_submission_result("preflight")
+
+    # Verify submit() writes .temper-preflight.status atomically via .tmp + mv.
+    atomic_backend = object.__new__(DispatcherBackend)
+    atomic_backend.profile = SimpleNamespace(
+        backend="Slurm", slurm_preflight=True
+    )
+    context = SimpleNamespace(
+        remote_root="/scratch/attempt", write_file=lambda *args: None
+    )
+    atomic_backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=context,
+            gen_script=lambda job: "script",
+            gen_script_command=lambda job: "run",
+        )
+    )
+    atomic_backend._job = SimpleNamespace(script_file_name="job.sub", job_id="")
+    commands: list[str] = []
+
+    def capture_command(command: str) -> str:
+        commands.append(command)
+        raise ConnectionError("stop after preflight")
+
+    atomic_backend._command = capture_command
+    with pytest.raises(ConnectionError):
+        atomic_backend.submit()
+    assert len(commands) == 1
+    assert ".temper-preflight.status.tmp" in commands[0]
+    assert (
+        "mv .temper-preflight.status.tmp .temper-preflight.status"
+        in commands[0]
+    )
+
+
+@pytest.mark.parametrize("squeue_state", ["FAILED", "CANCELLED+", "TIMEOUT"])
+def test_slurm_scheduler_status_preserves_terminal_squeue_when_sacct_unavailable(
+    squeue_state: str,
+) -> None:
+    """Keep terminal squeue failure states when sacct is disabled or unavailable."""
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
+
+    backend = object.__new__(DispatcherBackend)
+    backend.profile = SimpleNamespace(backend="Slurm")
+    backend._job = SimpleNamespace(job_id="123")
+    backend.record = SimpleNamespace(observation={})
+    import io
+
+    def block_call(command: str) -> tuple[int, None, io.BytesIO, io.BytesIO]:
+        if command.startswith("squeue"):
+            return 0, None, io.BytesIO(f"{squeue_state}\n".encode()), io.BytesIO(b"")
+        return 1, None, io.BytesIO(b""), io.BytesIO(b"Slurm accounting storage is disabled")
+
+    backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=SimpleNamespace(
+                remote_root="/scratch/attempt",
+                block_call=block_call,
+            ),
+            check_finish_tag=lambda job: False,
+        )
+    )
+    assert backend._scheduler_status() == "failed"
+
+
+def test_partial_download_files_cleaned_up_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Always unlink .partial files when SFTP or Bohrium download fails."""
+    pytest.importorskip("dpdispatcher")
+    DispatcherBackend = pytest.importorskip(
+        "temper.job_management.dispatcher"
+    ).DispatcherBackend
+
+    # SFTP checksum mismatch removes stderr.log.partial.
+    sftp_root = tmp_path / "sftp"
+    sftp_root.mkdir()
+    sftp_backend = object.__new__(DispatcherBackend)
+    sftp_backend.root = sftp_root
+    sftp_backend.profile = SimpleNamespace(backend="Slurm")
+    sftp_backend._bundle = None
+    monkeypatch.setattr(
+        "temper.job_management.dispatcher.get_download_files",
+        lambda bundle: (["stderr.log"], []),
+    )
+
+    def write_corrupt(remote: str, local: str) -> None:
+        Path(local).write_bytes(b"corrupted bytes")
+
+    sftp_backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=SimpleNamespace(
+                remote_root="/remote/attempt",
+                sftp=SimpleNamespace(
+                    listdir_attr=lambda remote: [
+                        SimpleNamespace(
+                            filename="stderr.log", st_mode=stat.S_IFREG
+                        )
+                    ],
+                    get=write_corrupt,
+                ),
+            )
+        )
+    )
+    sftp_backend._command = lambda cmd: ("0" * 64) + "  stderr.log"
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        sftp_backend.collect()
+    assert not (sftp_root / "stderr.log.partial").exists()
+    assert not (sftp_root / "stderr.log").exists()
+
+    # Bohrium stream failure removes .results.zip.partial.
+    import requests
+
+    cloud_root = tmp_path / "cloud"
+    cloud_root.mkdir()
+    cloud_backend = object.__new__(DispatcherBackend)
+    cloud_backend.root = cloud_root
+    cloud_backend.profile = SimpleNamespace(backend="Bohrium", timeout=5)
+    cloud_backend._bundle = None
+    cloud_backend._job = SimpleNamespace(job_id=99)
+    cloud_backend.submission = SimpleNamespace(
+        machine=SimpleNamespace(
+            context=SimpleNamespace(remote_root="/remote/cloud"),
+            job=SimpleNamespace(
+                detail=lambda job_id: {"resultUrl": "https://example.invalid/r.zip"}
+            ),
+        )
+    )
+
+    class BrokenResponse:
+        def __enter__(self) -> BrokenResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_content(self, chunk_size: int):
+            yield b"partial zip data"
+            raise ConnectionError("dropped mid-stream")
+
+    monkeypatch.setattr(
+        requests, "get", lambda *args, **kwargs: BrokenResponse()
+    )
+    with pytest.raises(ConnectionError, match="dropped mid-stream"):
+        cloud_backend.collect()
+    assert not (cloud_root / ".results.zip.partial").exists()
+
+
+def test_resource_schema_and_loader_validation_edge_cases(
+    tmp_path: Path,
+) -> None:
+    """Validate cache_root safety, resource field types, and loader ValueError."""
+    from temper.job_management.resources import load_resource_profile
+
+    for bad_cache in ("/", "/tmp/../etc", "/tmp\\bad"):
+        with pytest.raises(ValueError, match="cache_root"):
+            RuntimeEnvironment(cache_root=bad_cache)
+
+    with pytest.raises(ValueError, match="queue_name"):
+        RemoteResource(
+            name="cluster",
+            backend="Slurm",
+            hostname="host",
+            username="user",
+            key_filename="key",
+            resources={"queue_name": 123},
+        )
+    with pytest.raises(ValueError, match="kwargs"):
+        RemoteResource(
+            name="cluster",
+            backend="Slurm",
+            hostname="host",
+            username="user",
+            key_filename="key",
+            resources={"kwargs": ["not", "a", "dict"]},
+        )
+
+    bad_profile = tmp_path / "bad_profile.yaml"
+    bad_profile.write_text(
+        "name: cluster\nbackend: Slurm\nhostname: host\n"
+        "username: user\nkey_filename: 12345\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="key_filename"):
+        load_resource_profile(bad_profile)

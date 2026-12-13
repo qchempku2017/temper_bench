@@ -9,6 +9,7 @@ operation runs.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date, timedelta
 from importlib.metadata import version
 import json
 import logging
@@ -42,6 +43,7 @@ import paramiko
 if TYPE_CHECKING:
     from dpdispatcher.machines.openapi import OpenAPI
     from dpdispatcher.contexts.openapi_context import OpenAPIContext
+    from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 
 for _handler in list(_dispatcher_log.handlers):
     _dispatcher_log.removeHandler(_handler)
@@ -56,14 +58,53 @@ from temper.job_management.input_utils import (
     get_dataset_and_model_hashes,
     load_bundle,
 )
+from temper.job_management.resources import render_job_script
 from temper.job_management.schemas.records import ComputationStatus, JobRecord
 from temper.job_management.schemas.resources import RemoteResource
 from temper.utils.file_hashing import file_sha256
 
+_BOHRIUM_LAUNCHED_STATUSES: frozenset[int] = frozenset(
+    {-1, 0, 1, 2, 3, 4, 5, 6, 9}
+)
+
 
 # Overwrite default SSH session implementation in DPDispatcher.
 class _VerifiedSession(SSHSession):
+    """SSH session enforcing host-key verification and bounded connection retries.
+
+    Parameters
+    ----------
+    profile : RemoteResource
+        SSH execution resource profile containing connection settings
+        and environment variable names for credentials.
+
+    Attributes
+    ----------
+    _known_hosts : str or None
+        Local path to an explicit ``known_hosts`` file, if configured.
+    _password : str or None
+        Resolved SSH password from ``profile.password_env`` when no key
+        file is configured.
+    """
+
     def __init__(self, profile: RemoteResource) -> None:
+        """Initialize the verified SSH session from a resource profile.
+
+        Parameters
+        ----------
+        profile : RemoteResource
+            SSH execution resource profile.
+
+        Raises
+        ------
+        KeyError
+            If a configured ``password_env`` or ``passphrase_env``
+            environment variable is not set.
+        OSError
+            If the initial SSH connection cannot be established.
+        paramiko.SSHException
+            If host-key verification or authentication fails.
+        """
         self._known_hosts: str | None = profile.known_hosts
         self._password: str | None = (
             os.environ[profile.password_env]
@@ -86,6 +127,23 @@ class _VerifiedSession(SSHSession):
         )
 
     def _setup_ssh(self) -> None:
+        """Connect to the SSH host with up to five attempts for transient errors.
+
+        Raises
+        ------
+        paramiko.AuthenticationException
+            If SSH authentication is rejected.
+        paramiko.BadHostKeyException
+            If the server host key does not match trusted host keys.
+        FileNotFoundError
+            If a configured key or ``known_hosts`` file does not exist.
+        PermissionError
+            If a configured key or ``known_hosts`` file cannot be read.
+        OSError
+            If all five connection attempts fail with transport errors.
+        EOFError
+            If all five connection attempts fail due to unexpected EOF.
+        """
         for attempt in range(5):
             try:
                 self._connect_once()
@@ -105,6 +163,17 @@ class _VerifiedSession(SSHSession):
                 time.sleep(10)
 
     def _connect_once(self) -> None:
+        """Perform a single SSH connection attempt with strict host-key verification.
+
+        Raises
+        ------
+        ConnectionError
+            If the connected SSH client has no underlying transport.
+        OSError
+            If the network connection or key loading fails.
+        paramiko.SSHException
+            If host-key verification or authentication fails.
+        """
         if self.ssh is not None:
             self.ssh.close()
         self.ssh = paramiko.SSHClient()
@@ -117,20 +186,25 @@ class _VerifiedSession(SSHSession):
             if self.proxy_command
             else None
         )
-        self.ssh.connect(
-            self.hostname,
-            port=self.port,
-            username=self.username,
-            key_filename=self.key_filename,
-            passphrase=self.passphrase,
-            password=self._password,
-            timeout=self.timeout,
-            auth_timeout=self.timeout,
-            banner_timeout=self.timeout,
-            allow_agent=False,
-            look_for_keys=False,
-            sock=proxy,
-        )
+        try:
+            self.ssh.connect(
+                self.hostname,
+                port=self.port,
+                username=self.username,
+                key_filename=self.key_filename,
+                passphrase=self.passphrase,
+                password=self._password,
+                timeout=self.timeout,
+                auth_timeout=self.timeout,
+                banner_timeout=self.timeout,
+                allow_agent=False,
+                look_for_keys=False,
+                sock=proxy,
+            )
+        except BaseException:
+            if proxy is not None:
+                proxy.close()
+            raise
         transport = self.ssh.get_transport()
         if transport is None:
             raise ConnectionError("SSH connection has no transport.")
@@ -188,6 +262,7 @@ class _VerifiedSession(SSHSession):
         """Return an SFTP channel with the configured operation timeout.
 
         This is used for all file transfers.
+
         Returns
         -------
         paramiko.SFTPClient
@@ -212,6 +287,37 @@ class _VerifiedSession(SSHSession):
 
 # Overwrite default SSH context implementation in DPDispatcher.
 class _VerifiedContext(SSHContext):
+    """SSH transfer context using a verified session and attempt-scoped remote path.
+
+    Parameters
+    ----------
+    root : Path
+        Local attempt directory.
+    profile : RemoteResource
+        SSH resource profile with a resolved ``remote_root``.
+    token : str
+        Unique 32-character hexadecimal attempt token.
+
+    Attributes
+    ----------
+    submission : Submission or None
+        Bound DPDispatcher submission object.
+    submission_hash : str or None
+        Hash of the bound submission.
+    init_local_root, temp_local_root, local_root : str
+        Normalized local attempt directory path.
+    init_remote_root, temp_remote_root : str
+        Base remote scratch root directory from ``profile.remote_root``.
+    remote_root : str
+        Attempt-specific remote working directory ``<remote_root>/temper_<token>``.
+    remote_profile : dict[str, Any]
+        Non-secret SSH profile metadata used by DPDispatcher.
+    clean_asynchronously : bool
+        Always False so remote cleanup completes synchronously.
+    ssh_session : _VerifiedSession
+        Verified SSH session for command execution and SFTP transfers.
+    """
+
     # The parent constructor creates its own SSH session and remote
     # directory.
     # TEMPER supplies the verified session and defers directory creation
@@ -220,6 +326,22 @@ class _VerifiedContext(SSHContext):
     def __init__(
         self, root: Path, profile: RemoteResource, token: str
     ) -> None:
+        """Initialize the SSH context without creating remote directories yet.
+
+        Parameters
+        ----------
+        root : Path
+            Local attempt directory.
+        profile : RemoteResource
+            SSH resource profile with a non-None ``remote_root``.
+        token : str
+            Unique attempt token used to name the remote directory.
+
+        Raises
+        ------
+        ValueError
+            If ``profile.remote_root`` is None.
+        """
         self.submission: Submission | None = None
         self.submission_hash: str | None = None
         if profile.remote_root is None:
@@ -304,6 +426,16 @@ class _VerifiedContext(SSHContext):
 
 
 class _ExplicitSlurm(Slurm):
+    """Slurm machine subclass writing explicit ``--ntasks-per-node`` and ``--cpus-per-task``.
+
+    Attributes
+    ----------
+    tasks_per_node : int
+        Number of tasks per node written to ``#SBATCH --ntasks-per-node``.
+    cpus_per_task : int
+        Number of CPUs per task written to ``#SBATCH --cpus-per-task``.
+    """
+
     tasks_per_node: int = 1
     cpus_per_task: int = 1
 
@@ -339,10 +471,12 @@ class DispatcherBackend:
         Durable attempt, including sanitized dispatcher state when
         resuming.
     root : Path
-        Absolute local attempt directory. bundle.json is required for
-        upload, then removed locally after confirmed submission. Later
-        operations use the shared bundle referenced by the job record,
-        including the file locations saved in that shared bundle.
+        Absolute local attempt directory. ``bundle.json`` is required for
+        upload and retained locally for result loading; copied input
+        datasets, pretrained weights, and temporary upload archives are
+        removed after confirmed submission. Later operations use the
+        shared bundle referenced by the job record, including the file
+        locations saved in that shared bundle.
     checkpoint : Callable[[], None]
         Persist the current record immediately, including cloud upload
         IDs.
@@ -373,8 +507,10 @@ class DispatcherBackend:
         self.profile: RemoteResource = RemoteResource.model_validate(
             record.resource
         )
-        self._checkpoint = checkpoint
-        self._bundle = load_bundle(record, root, require_packaged=True)
+        self._checkpoint: Callable[[], None] = checkpoint
+        self._bundle: MLFFTrainBundle = load_bundle(
+            record, root, require_packaged=True
+        )
         state = record.dispatcher
         token = str(state.setdefault("token", uuid4().hex))
         if not re.fullmatch(r"[0-9a-f]{32}", token):
@@ -481,13 +617,14 @@ class DispatcherBackend:
                 task_list=[task],
             )
             self.submission.generate_jobs()
-        self._job = self.submission.belonging_jobs[0]
+        self._job: Job = self.submission.belonging_jobs[0]
         for key in ("upload_path", "jgid"):
             if key in state:
                 setattr(self._job, key, state[key])
         self._snapshot()
 
     def _snapshot(self) -> None:
+        """Copy non-secret DPDispatcher submission and job metadata into the record."""
         state = self.record.dispatcher
         state["submission"] = json.loads(
             json.dumps(self.submission.serialize())
@@ -497,6 +634,18 @@ class DispatcherBackend:
                 state[key] = getattr(self._job, key)
 
     def _cloud_machine(self) -> OpenAPI:
+        """Return the active DPDispatcher OpenAPI machine for Bohrium operations.
+
+        Returns
+        -------
+        OpenAPI
+            DPDispatcher OpenAPI machine instance.
+
+        Raises
+        ------
+        TypeError
+            If the configured backend is not ``Bohrium``.
+        """
         if self.profile.backend != "Bohrium":
             raise TypeError("This operation requires the Bohrium backend.")
         # Construction above pairs this discriminator with OpenAPI.
@@ -505,9 +654,40 @@ class DispatcherBackend:
         return cast("OpenAPI", self.submission.machine)
 
     def _cloud_context(self) -> OpenAPIContext:
-        return cast("OpenAPIContext", self._cloud_machine().context)
+        """Return the active DPDispatcher OpenAPIContext for Bohrium operations.
+
+        Returns
+        -------
+        OpenAPIContext
+            DPDispatcher OpenAPI context instance.
+
+        Raises
+        ------
+        TypeError
+            If the configured backend is not ``Bohrium``.
+        """
+        return self._cloud_machine().context
 
     def _command(self, command: str) -> str:
+        """Run a shell command on the SSH host and return decoded standard output.
+
+        Parameters
+        ----------
+        command : str
+            Complete shell command to execute over the verified SSH session.
+
+        Returns
+        -------
+        str
+            UTF-8 decoded standard output from the command.
+
+        Raises
+        ------
+        RuntimeError
+            If the remote command exits with a nonzero status.
+        OSError
+            If the SSH connection or command execution fails.
+        """
         context = self.submission.machine.context
         stdin, stdout, stderr = context.ssh_session.exec_command(command)
         output = stdout.read().decode("utf-8")
@@ -534,17 +714,7 @@ class DispatcherBackend:
             raise ValueError(
                 "Resolve the runtime environment before uploading."
             )
-        # Keep this shell alive so its EXIT trap can remove owned
-        # caches.
-        script = "\n".join(
-            [
-                "#!/usr/bin/env bash",
-                "set -eo pipefail",
-                *environment.shell_lines(),
-                "bash run.sh",
-                "",
-            ]
-        )
+        script = render_job_script(environment)
         (self.root / "temper_job.sh").write_text(
             script, encoding="utf-8", newline="\n"
         )
@@ -613,6 +783,24 @@ class DispatcherBackend:
 
     @staticmethod
     def _confirmed_response(response: Any) -> dict[str, Any]:
+        """Validate a Bohrium HTTP response and return its ``data`` payload.
+
+        Parameters
+        ----------
+        response : Any
+            HTTP response object returned by the Bohrium client.
+
+        Returns
+        -------
+        dict[str, Any]
+            Parsed ``data`` dictionary from a successful response body.
+
+        Raises
+        ------
+        RuntimeError
+            If ``response`` is None or the JSON body does not report
+            ``code == 0``.
+        """
         if response is None:
             raise RuntimeError("Cloud operation returned no confirmation.")
         response.raise_for_status()
@@ -622,6 +810,24 @@ class DispatcherBackend:
         return body.get("data") or {}
 
     def _upload_cloud_archive(self, archive: Path, token: str) -> None:
+        """Upload a packaged job archive to Bohrium object storage.
+
+        Parameters
+        ----------
+        archive : Path
+            Local zip archive path to upload.
+        token : str
+            Temporary upload token returned when the Bohrium job draft
+            was created.
+
+        Raises
+        ------
+        RuntimeError
+            If any single-part or multi-part upload request fails to
+            confirm success.
+        OSError
+            If the local archive cannot be read.
+        """
         storage = self.submission.machine.context.storage
         key = self._job.upload_path
         chunk_size = 50 * 1024 * 1024
@@ -700,11 +906,12 @@ class DispatcherBackend:
             script = shlex.quote(self._job.script_file_name)
             if self.profile.slurm_preflight:
                 self._command(
-                    f"cd {shlex.quote(context.remote_root)} && sbatch"
+                    f"cd {shlex.quote(context.remote_root)} && ( sbatch"
                     f" --test-only {script} > .temper-preflight.stdout 2>"
-                    " .temper-preflight.stderr; temper_status=$?; cd"
-                    f" {shlex.quote(context.remote_root)} && printf '%s'"
-                    ' "$temper_status" > .temper-preflight.status'
+                    " .temper-preflight.stderr; temper_status=$?; printf '%s'"
+                    ' "$temper_status" > .temper-preflight.status.tmp;'
+                    " mv .temper-preflight.status.tmp"
+                    " .temper-preflight.status )"
                 )
                 self._read_submission_result("preflight")
             # Publish the exit status last. Its absence means the
@@ -726,6 +933,31 @@ class DispatcherBackend:
         self._snapshot()
 
     def _read_submission_result(self, phase: str) -> str:
+        """Read and persist remote scheduler status, stdout, and stderr for a submission phase.
+
+        Parameters
+        ----------
+        phase : str
+            Submission phase identifier, either ``"preflight"`` or ``"submit"``.
+
+        Returns
+        -------
+        str
+            Standard output recorded for a zero-exit scheduler command.
+
+        Raises
+        ------
+        SubmissionRejected
+            If preflight or submission fails with a recognized scheduler
+            policy or input rejection message.
+        RuntimeError
+            If submission exits nonzero with both a job ID and failure
+            status, or if preflight or submission fails with transient
+            controller/transport or ambiguous errors that do not prove
+            rejection.
+        OSError
+            If remote status or output files cannot be read or written locally.
+        """
         context = self.submission.machine.context
         code = int(context.read_file(f".temper-{phase}.status").strip())
         output = context.read_file(f".temper-{phase}.stdout")
@@ -752,34 +984,34 @@ class DispatcherBackend:
                         "Scheduler returned both a job ID and failure status;"
                         " reconcile before retrying."
                     )
-                # A nonzero scheduler-client exit can itself mean that
-                # the
-                # controller's reply was lost after accepting the job.
-                # Only
-                # recognizable policy/input rejection is safe to retry.
-                diagnostic = error.lower()
-                transport_error = re.search(
-                    r"socket|timed? out|connection|communication|transport|no"
-                    r" response|unexpected response|send/recv",
-                    diagnostic,
+            # A nonzero scheduler-client exit can itself mean that the
+            # controller's reply was lost or the controller was temporarily
+            # unreachable. Only recognizable policy/input rejection proves a
+            # permanent rejection.
+            diagnostic = error.lower()
+            transport_error = re.search(
+                r"socket|timed? out|connection|communication|transport|no"
+                r" response|unexpected response|send/recv|"
+                r"unable to contact|connect failure|temporarily unable",
+                diagnostic,
+            )
+            rejection = re.search(
+                r"invalid"
+                r" (?:account|partition|qos|resource|constraint|"
+                r"feature|time|node)|"
+                r"unknown (?:queue|partition)|unauthorized|not"
+                r" authorized|permission denied|"
+                r"job rejected|submission rejected|violates|illegal"
+                r" (?:attribute|option|-l)|"
+                r"requested node configuration is not"
+                r" available|job_submit",
+                diagnostic,
+            )
+            if transport_error or not rejection:
+                raise RuntimeError(
+                    "Scheduler failure does not prove rejection; reconcile"
+                    " before retrying."
                 )
-                rejection = re.search(
-                    r"invalid"
-                    r" (?:account|partition|qos|resource|constraint|"
-                    r"feature|time|node)|"
-                    r"unknown (?:queue|partition)|unauthorized|not"
-                    r" authorized|permission denied|"
-                    r"job rejected|submission rejected|violates|illegal"
-                    r" (?:attribute|option|-l)|"
-                    r"requested node configuration is not"
-                    r" available|job_submit",
-                    diagnostic,
-                )
-                if transport_error or not rejection:
-                    raise RuntimeError(
-                        "Scheduler failure does not prove rejection; reconcile"
-                        " before retrying."
-                    )
             raise SubmissionRejected(
                 f"Scheduler {phase} rejected with exit status {code}."
             )
@@ -787,6 +1019,23 @@ class DispatcherBackend:
 
     @staticmethod
     def _parse_id(value: str) -> str:
+        """Extract and validate a scheduler job identifier from raw command output.
+
+        Parameters
+        ----------
+        value : str
+            Raw scheduler stdout or user-supplied job identifier string.
+
+        Returns
+        -------
+        str
+            Validated scheduler job identifier (before any ``;`` cluster suffix).
+
+        Raises
+        ------
+        ValueError
+            If ``value`` does not contain a valid scheduler job identifier.
+        """
         candidate = value.strip().split(";")[0]
         if not re.fullmatch(r"[0-9]+(?:[.][A-Za-z0-9_.-]+)?", candidate):
             raise ValueError(
@@ -885,7 +1134,24 @@ class DispatcherBackend:
             self._job.job_id = (
                 int(parsed) if self.profile.backend == "Bohrium" else parsed
             )
-        elif self.profile.backend != "Bohrium" and not self._job.job_id:
+        elif self.profile.backend == "Bohrium":
+            if not self._job.job_id:
+                return False
+            if self.record.submission_status not in {"uploading", "uploaded"}:
+                detail = self._cloud_machine().job.detail(self._job.job_id)
+                if not isinstance(detail, dict):
+                    return False
+                status_code = detail.get("status")
+                self.record.observation = {
+                    "status": status_code,
+                    "exit_code": detail.get("exitCode"),
+                }
+                if (
+                    type(status_code) is not int
+                    or status_code not in _BOHRIUM_LAUNCHED_STATUSES
+                ):
+                    return False
+        elif not self._job.job_id:
             try:
                 receipt = self._read_submission_result("submit")
             except FileNotFoundError:
@@ -904,17 +1170,37 @@ class DispatcherBackend:
         return bool(self._job.job_id)
 
     def _find_scheduler_job(self) -> str:
-        """Reconcile Slurm jobs by the unique owned attempt working
-        directory."""
+        """Reconcile Slurm jobs by the unique owned attempt working directory.
+
+        Returns
+        -------
+        str
+            Matching Slurm job ID for ``context.remote_root``, or an empty
+            string if the backend is not Slurm or no job matches.
+
+        Raises
+        ------
+        RuntimeError
+            If multiple Slurm jobs match the attempt working directory.
+        ValueError
+            If a matching scheduler record contains an invalid job ID.
+        """
         if self.profile.backend != "Slurm":
             # PBS installations differ; require a verified explicit ID.
             return ""
         context = self.submission.machine.context
         matches: set[str] = set()
+        created_date = self.record.created_at[:10]
+        try:
+            start_date = (
+                date.fromisoformat(created_date) - timedelta(days=1)
+            ).isoformat()
+        except ValueError:
+            start_date = created_date
         commands = [
             "squeue -h -o '%i|%Z'",
             "sacct -n -X -P --starttime="
-            + shlex.quote(self.record.created_at[:10])
+            + shlex.quote(start_date)
             + " --format=JobIDRaw,WorkDir",
         ]
         for command in commands:
@@ -984,9 +1270,37 @@ class DispatcherBackend:
         return self._scheduler_status()
 
     def _scheduler_status(self) -> ComputationStatus:
+        """Query Slurm or PBS for the current computation status of the job.
+
+        Returns
+        -------
+        ComputationStatus
+            Observed scheduler computation state (``"waiting"``,
+            ``"running"``, ``"completed"``, ``"failed"``, or ``"unknown"``).
+
+        Raises
+        ------
+        RuntimeError
+            If the scheduler status query fails for reasons other than an
+            unknown or finished job ID.
+        ValueError
+            If the saved job identifier is invalid.
+        """
         context = self.submission.machine.context
         job_id = self._parse_id(str(self._job.job_id))
         if self.profile.backend == "Slurm":
+            terminal_states = {
+                "FAILED",
+                "CANCELLED",
+                "TIMEOUT",
+                "NODE_FAIL",
+                "OUT_OF_MEMORY",
+                "PREEMPTED",
+                "BOOT_FAIL",
+                "DEADLINE",
+                "COMPLETED",
+            }
+            squeue_states: set[str] = set()
             code, _, stdout, stderr = context.block_call(
                 f"squeue -h -o '%T' -j {shlex.quote(job_id)}"
             )
@@ -995,19 +1309,26 @@ class DispatcherBackend:
             if code and "Invalid job id" not in error:
                 raise RuntimeError("Slurm status query failed.")
             if output:
-                states = set(output.split())
+                squeue_states = {
+                    token.rstrip("+") for token in output.split()
+                }
                 self.record.observation = {
                     "scheduler": "Slurm",
-                    "states": sorted(states),
+                    "states": sorted(squeue_states),
                 }
-                if states & {
+                if squeue_states & {
                     "RUNNING",
                     "COMPLETING",
                     "CONFIGURING",
                     "STAGE_OUT",
                 }:
                     return "running"
-                if states & {"PENDING", "SUSPENDED", "REQUEUED", "RESIZING"}:
+                if squeue_states & {
+                    "PENDING",
+                    "SUSPENDED",
+                    "REQUEUED",
+                    "RESIZING",
+                }:
                     return "waiting"
             if self.submission.machine.check_finish_tag(self._job):
                 return "completed"
@@ -1016,7 +1337,11 @@ class DispatcherBackend:
                 " --format=JobIDRaw,State,ExitCode"
             )
             if code:
-                return "unknown"  # Accounting may be disabled at this site.
+                # Accounting may be disabled at this site; preserve a terminal
+                # state already observed in squeue when no finish tag exists.
+                if squeue_states & terminal_states:
+                    return "failed"
+                return "unknown"
             for line in stdout.read().decode().splitlines():
                 columns = line.split("|")
                 if len(columns) >= 3 and columns[0] == job_id:
@@ -1026,21 +1351,13 @@ class DispatcherBackend:
                         "state": state,
                         "exit_code": columns[2],
                     }
-                    if state in {
-                        "FAILED",
-                        "CANCELLED",
-                        "TIMEOUT",
-                        "NODE_FAIL",
-                        "OUT_OF_MEMORY",
-                        "PREEMPTED",
-                        "BOOT_FAIL",
-                        "DEADLINE",
-                        "COMPLETED",
-                    }:
+                    if state in terminal_states:
                         # Without the task completion tag, even
                         # scheduler exit 0
                         # does not prove the TEMPER command completed.
                         return "failed"
+            if squeue_states & terminal_states:
+                return "failed"
             return "unknown"
         code, _, stdout, stderr = context.block_call(
             f"qstat -x -f {shlex.quote(job_id)}"
@@ -1119,42 +1436,66 @@ class DispatcherBackend:
             # after all
             # connection attempts fail. Require a fresh successful
             # response.
-            with requests.get(
-                url,
-                stream=True,
-                timeout=(self.profile.timeout, self.profile.timeout),
-            ) as response:
-                response.raise_for_status()
-                # Download results as zip files in 1MB blocks.
-                with archive.open("wb") as stream:
-                    for block in response.iter_content(1024 * 1024):
-                        stream.write(block)
-            with ZipFile(archive) as zipped:
-                for entry in zipped.infolist():
-                    name = PurePosixPath(entry.filename).as_posix()
-                    if entry.is_dir() or not is_selected_for_download(name, patterns):
-                        continue
-                    if stat.S_ISLNK(entry.external_attr >> 16):
-                        raise ValueError(
-                            "Result archives must not contain symbolic links."
+            try:
+                with requests.get(
+                    url,
+                    stream=True,
+                    timeout=(self.profile.timeout, self.profile.timeout),
+                ) as response:
+                    response.raise_for_status()
+                    # Download results as zip files in 1MB blocks.
+                    with archive.open("wb") as stream:
+                        for block in response.iter_content(1024 * 1024):
+                            stream.write(block)
+                with ZipFile(archive) as zipped:
+                    for entry in zipped.infolist():
+                        name = PurePosixPath(entry.filename).as_posix()
+                        if entry.is_dir() or not is_selected_for_download(
+                            name, patterns
+                        ):
+                            continue
+                        if stat.S_ISLNK(entry.external_attr >> 16):
+                            raise ValueError(
+                                "Result archives must not contain symbolic"
+                                " links."
+                            )
+                        destination = self._destination(name)
+                        temporary = destination.with_name(
+                            destination.name + ".partial"
                         )
-                    destination = self._destination(name)
-                    temporary = destination.with_name(
-                        destination.name + ".partial"
-                    )
-                    with zipped.open(entry) as incoming, temporary.open(
-                        "wb"
-                    ) as outgoing:
-                        while block := incoming.read(1024 * 1024):
-                            outgoing.write(block)
-                        outgoing.flush()
-                        os.fsync(outgoing.fileno())
-                    os.replace(temporary, destination)
-                    manifest[name] = file_sha256(destination)
-            archive.unlink()
+                        try:
+                            with zipped.open(entry) as incoming, temporary.open(
+                                "wb"
+                            ) as outgoing:
+                                while block := incoming.read(1024 * 1024):
+                                    outgoing.write(block)
+                                outgoing.flush()
+                                os.fsync(outgoing.fileno())
+                            os.replace(temporary, destination)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                        manifest[name] = file_sha256(destination)
+            finally:
+                archive.unlink(missing_ok=True)
         else:
 
             def visit(relative: str) -> None:
+                """Recursively traverse remote directories and download selected files.
+
+                Parameters
+                ----------
+                relative : str
+                    POSIX directory path relative to ``context.remote_root``.
+
+                Raises
+                ------
+                ValueError
+                    If a selected remote entry is not a regular file, its
+                    path is unsafe, or its downloaded SHA-256 digest does
+                    not match the remote ``sha256sum``.
+                OSError
+                    If SFTP listing, download, or local file replacement fails.
+                """
                 remote = str(PurePosixPath(context.remote_root) / relative)
                 for entry in context.sftp.listdir_attr(remote):
                     name = str(PurePosixPath(relative) / entry.filename)
@@ -1180,16 +1521,19 @@ class DispatcherBackend:
                         temporary = destination.with_name(
                             destination.name + ".partial"
                         )
-                        context.sftp.get(
-                            remote_file, os.path.normpath(str(temporary))
-                        )
-                        if file_sha256(temporary) != expected:
-                            raise ValueError(
-                                "Downloaded output checksum mismatch."
+                        try:
+                            context.sftp.get(
+                                remote_file, os.path.normpath(str(temporary))
                             )
-                        with temporary.open("rb+") as stream:
-                            os.fsync(stream.fileno())
-                        os.replace(temporary, destination)
+                            if file_sha256(temporary) != expected:
+                                raise ValueError(
+                                    "Downloaded output checksum mismatch."
+                                )
+                            with temporary.open("rb+") as stream:
+                                os.fsync(stream.fileno())
+                            os.replace(temporary, destination)
+                        finally:
+                            temporary.unlink(missing_ok=True)
                         manifest[name] = expected
 
             visit(".")
@@ -1200,6 +1544,25 @@ class DispatcherBackend:
         return manifest
 
     def _destination(self, name: str) -> Path:
+        """Resolve a bundle-relative output path inside the local attempt directory.
+
+        Parameters
+        ----------
+        name : str
+            Bundle-relative POSIX path for a downloaded output file.
+
+        Returns
+        -------
+        Path
+            Resolved local destination path with parent directories created.
+
+        Raises
+        ------
+        ValueError
+            If the resolved path escapes ``self.root``.
+        OSError
+            If parent directories cannot be created.
+        """
         destination = (self.root / name).resolve()
         if not destination.is_relative_to(self.root.resolve()):
             raise ValueError("Output path escapes the attempt directory.")
@@ -1227,6 +1590,18 @@ class DispatcherBackend:
             self._command(command + " " + shlex.quote(str(self._job.job_id)))
 
     def _cloud_action(self, action: str) -> None:
+        """Send a lifecycle action (such as ``kill`` or ``del``) to Bohrium for the job.
+
+        Parameters
+        ----------
+        action : str
+            Bohrium job endpoint action name, such as ``"kill"`` or ``"del"``.
+
+        Raises
+        ------
+        RuntimeError
+            If the Bohrium API does not confirm success (except 404 on ``"del"``).
+        """
         from bohrium.resources.job.job import USE_SANDBOX
 
         prefix = (
