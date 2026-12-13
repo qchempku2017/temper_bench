@@ -1743,26 +1743,41 @@ class JobManager:
         Parameters
         ----------
         bundle_id : str
-            Exact full bundle ID. Completed and abandoned attempts are left
-            alone, including their saved statuses and remote jobs.
+            Exact full bundle ID. Completed, failed, cancelled, rejected,
+            and abandoned attempts are left alone, including their saved
+            statuses and remote jobs.
 
         Returns
         -------
         list[JobRecord]
             Updated attempts. Synchronization confirms termination and
             collects diagnostics; stopping a watcher never calls this
-            method. Abandoned attempts are returned unchanged for inspection.
+            method. Abandoned and already-terminal attempts are returned
+            unchanged for inspection.
+
+        Raises
+        ------
+        BlockingIOError
+            If another process holds the store lock.
+        ValueError
+            If saved job history is invalid.
+        OSError
+            If the store or its lock cannot be accessed.
         """
         with store_lock(self.store.root):
             records = self.list_attempts(bundle_id=bundle_id)
             for record in records:
                 if record.abandoned_at is not None:
                     continue
-                if record.computation_status in {
-                    "completed",
-                    "failed",
-                    "cancelled",
-                }:
+                if (
+                    record.submission_status == "rejected"
+                    or record.computation_status
+                    in {
+                        "completed",
+                        "failed",
+                        "cancelled",
+                    }
+                ):
                     continue
                 record.cancel_requested = True
                 self.store.save(record, "cancellation_intent")
@@ -1777,6 +1792,14 @@ class JobManager:
             return records
 
     def _cancel_unsubmitted(self, record: JobRecord) -> None:
+        """Cancel an unlaunched attempt and clean up any staged remote or local files.
+
+        Parameters
+        ----------
+        record : JobRecord
+            Prepared, uploading, or uploaded attempt record with
+            cancellation requested.
+        """
         if record.abandoned_at is not None:
             return
         backend = None
@@ -1830,6 +1853,16 @@ class JobManager:
             launch only reads remote evidence. A failed calculation
             requires resubmit. Abandoned attempts are returned unchanged;
             no remote operation is performed for them.
+
+        Raises
+        ------
+        BlockingIOError
+            If another process holds the store lock.
+        ValueError
+            If saved job history is invalid or an explicitly supplied
+            Bohrium draft ID conflicts with remote ownership checks.
+        OSError
+            If the store or its lock cannot be accessed.
         """
         with store_lock(self.store.root):
             records = self.list_attempts(bundle_id=bundle_id)
@@ -1906,9 +1939,9 @@ class JobManager:
         resource: str | None = None,
         domain: str | None = None,
         keep_remote_files: bool = False,
-    ) -> None:
-        """Synchronize repeatedly in the foreground until all selected
-        jobs are collected and optionally cleaned up.
+    ) -> list[JobRecord]:
+        """Synchronize repeatedly in the foreground until all progressable
+        selected jobs are collected and optionally cleaned up.
 
         Parameters
         ----------
@@ -1916,17 +1949,29 @@ class JobManager:
             Seconds between synchronization passes; must be positive.
         bundle_id, resource, domain : str or None, optional
             Exact selection filters. None includes all values. Abandoned
-            attempts are excluded from monitoring and the completion check.
+            attempts and non-progressable states (such as ``rejected``,
+            ``prepared``, or ``uncertain`` without pending unsubmitted
+            cancellation) are excluded from the wait condition.
         keep_remote_files : bool, default False
             Retain remote working files after collecting and verifying
-            results. When True, stop once every selected attempt has
-            verified results; otherwise wait for cleanup to complete.
-            A later synchronization without download_only performs cleanup.
+            results. When True, stop once every progressable submitted
+            attempt has verified results; otherwise wait for cleanup to
+            complete. A later synchronization without download_only
+            performs cleanup.
+
+        Returns
+        -------
+        list[JobRecord]
+            Selected records returned by the final synchronization pass.
 
         Raises
         ------
         ValueError
-            If interval is not positive.
+            If interval is not positive or saved history is invalid.
+        BlockingIOError
+            If another process holds the store lock.
+        OSError
+            If the store or its lock cannot be accessed.
         KeyboardInterrupt
             When stopped by the user. Remote calculations continue, and
             another watch or synchronization command resumes from JSON
@@ -1935,13 +1980,14 @@ class JobManager:
         if interval <= 0:
             raise ValueError("Watch interval must be positive.")
         while True:
+            all_records = self.synchronize(
+                bundle_id=bundle_id,
+                resource=resource,
+                domain=domain,
+                download_only=keep_remote_files,
+            )
             records = [
-                record for record in self.synchronize(
-                    bundle_id=bundle_id,
-                    resource=resource,
-                    domain=domain,
-                    download_only=keep_remote_files,
-                )
+                record for record in all_records
                 if record.abandoned_at is None
             ]
             logger.info(
@@ -1952,11 +1998,21 @@ class JobManager:
                 sum(r.cleanup_status == "completed" for r in records),
                 sum(r.error is not None for r in records),
             )
+            progressable = [
+                record for record in records
+                if record.submission_status == "submitted"
+                or (
+                    not keep_remote_files
+                    and record.cancel_requested
+                    and record.submission_status
+                    in {"prepared", "uploading", "uploaded"}
+                )
+            ]
             if all(
                 record.collection_status == "verified"
                 if keep_remote_files
                 else record.cleanup_status == "completed"
-                for record in records
+                for record in progressable
             ):
-                return
+                return all_records
             time.sleep(interval)

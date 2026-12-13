@@ -3104,3 +3104,233 @@ def test_abandon_excludes_known_cloud_draft_when_connection_fails(
     assert manager.plan_abandonment() == []
     assert _remote_changes(control) == before
     assert manager.list_attempts()[0].abandoned_at is None
+
+
+def test_watch_returns_immediately_for_non_progressable_attempts(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not hang in watch() when only rejected, prepared, or uncertain attempts exist."""
+    import temper.job_management.manager as manager_module
+
+    manager, control = managed
+    control["rejected"] = True
+    rejected = manager.submit(source_bundle, resource)
+    assert rejected.submission_status == "rejected"
+
+    slept: list[float] = []
+    monkeypatch.setattr(manager_module.time, "sleep", slept.append)
+    records = manager.watch(interval=0.01)
+    assert len(records) == 1
+    assert records[0].submission_status == "rejected"
+    assert slept == []
+
+
+def test_synchronize_remote_keep_watching_uses_post_watch_exit_code(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return exit code 0 when a pass-1 error resolves during --keep-watching."""
+    import temper.entrypoints.job as job_cli
+    import temper.job_management.manager as manager_module
+    from temper.entrypoints.main import main
+
+    manager, control = managed
+    manager.submit(source_bundle, resource)
+    control["status"] = "completed"
+    original_collect = FakeBackend.collect
+    calls = {"count": 0}
+
+    def flaky_collect(self: FakeBackend) -> dict[str, str]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ConnectionError("transient download glitch")
+        return original_collect(self)
+
+    monkeypatch.setattr(FakeBackend, "collect", flaky_collect)
+    monkeypatch.setattr(manager_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(job_cli, "JobManager", lambda root: manager)
+
+    with pytest.raises(SystemExit) as exited:
+        main(
+            [
+                "job",
+                "synchronize_remote",
+                "--bundle-write-root",
+                str(manager.store.root),
+                "--keep-watching",
+                "--interval",
+                "0.01",
+            ]
+        )
+    assert exited.value.code == 0
+    assert calls["count"] >= 2
+    assert manager.list_attempts()[0].collection_status == "verified"
+    assert manager.list_attempts()[0].error is None
+
+
+def test_cancel_skips_rejected_attempts(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+) -> None:
+    """Leave rejected attempts untouched when cancel() is invoked."""
+    manager, control = managed
+    control["rejected"] = True
+    rejected = manager.submit(source_bundle, resource)
+    assert rejected.submission_status == "rejected"
+
+    cancelled = manager.cancel(rejected.bundle_id)
+    assert len(cancelled) == 1
+    assert cancelled[0].cancel_requested is False
+    assert control["cancels"] == 0
+    reloaded = manager.list_attempts()[0]
+    assert reloaded.cancel_requested is False
+
+
+def test_resubmit_retires_rejected_attempt_and_clears_error(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+) -> None:
+    """Retiring a rejected attempt during resubmit() clears its stale error."""
+    manager, control = managed
+    control["rejected"] = True
+    rejected = manager.submit(source_bundle, resource)
+    assert rejected.submission_status == "rejected"
+    assert rejected.error is not None
+
+    control["rejected"] = False
+    outcomes = manager.resubmit()
+    assert len(outcomes) == 1
+    assert outcomes[0]["action"] == "submitted"
+    attempts = manager.list_attempts()
+    assert len(attempts) == 2
+    retired = attempts[0]
+    assert retired.submission_status == "rejected"
+    assert retired.cleanup_status == "completed"
+    assert retired.error is None
+
+
+def test_submit_expands_tilde_in_bundle_paths(
+    managed: tuple[JobManager, dict[str, object]],
+    source_bundle: MLFFTrainBundle,
+    resource: RemoteResource,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Expand ~ in bundle root_path and artifact paths before model validation."""
+    manager, _ = managed
+    fake_home = source_bundle.training_unit.root_path.parent
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    rel_root = source_bundle.training_unit.root_path.relative_to(fake_home)
+    bundle_dict = source_bundle.as_dict()
+    bundle_dict["training_unit"]["root_path"] = f"~/{rel_root.as_posix()}"
+    for artifact in bundle_dict["mlff_spec"]["pretrained_model"][
+        "artifacts"
+    ].values():
+        rel_art = Path(artifact["path"]).relative_to(fake_home)
+        artifact["path"] = f"~/{rel_art.as_posix()}"
+
+    bundle_file = tmp_path / "tilde_bundle.json"
+    bundle_file.write_text(json.dumps(bundle_dict), encoding="utf-8")
+    tilde_bundle = MLFFTrainBundle.from_json_file(
+        bundle_file, context={"verify_files": False}
+    )
+
+    record = manager.submit(tilde_bundle, resource)
+    assert record.submission_status == "submitted"
+
+
+def test_long_domain_and_tilde_bundle_directory(
+    source_bundle: MLFFTrainBundle,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Preserve a long domain name when resolving a user-relative job root.
+
+    Parameters
+    ----------
+    source_bundle : MLFFTrainBundle
+        Experiment to save under the long domain name.
+    monkeypatch : pytest.MonkeyPatch
+        Makes the temporary directory the user's home.
+    tmp_path : Path
+        Temporary home and job store.
+    """
+    from temper.job_management.paths import bundle_directory
+
+    long_domain = "very_long_materials_domain_name_exceeding_thirty_two_chars"
+    split_root = source_bundle.training_unit.root_path
+    shutil.copytree(split_root / "demo_domain", split_root / long_domain)
+    long_unit = source_bundle.training_unit.model_copy(
+        update={"domain": long_domain}
+    )
+    long_bundle = MLFFTrainBundle(
+        training_unit=long_unit, mlff_spec=source_bundle.mlff_spec
+    )
+
+    jobs_root = normalize_bundle_root(tmp_path / "j")
+    bundle_dir = bundle_directory(jobs_root, long_bundle)
+    bundle_dir.mkdir(parents=True)
+    bundle_path = bundle_dir / "bundle.json"
+    long_bundle.to_json_file(bundle_path)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    tilde_root = Path("~") / "j"
+
+    restored = bundle_directory(normalize_bundle_root(tilde_root), long_bundle)
+    assert restored == bundle_dir
+    assert MLFFTrainBundle.from_json_file(restored / "bundle.json").training_unit.domain == long_domain
+
+
+def test_local_backend_submit_polls_briefly_so_immediate_status_is_known(
+    source_bundle: MLFFTrainBundle,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Wait briefly for supervisor heartbeat so immediate status() is not unknown."""
+    import threading
+    import time
+
+    from temper.job_management.local import LocalBackend
+    from temper.job_management.schemas.records import JobRecord
+
+    attempt_dir = tmp_path / "attempt_001"
+    attempt_dir, _ = source_bundle.write_submit_folder(attempt_dir)
+    profile = RemoteResource(
+        name="local", backend="Local", environments={"mace": {}}
+    )
+    record = JobRecord(
+        bundle_id=str(source_bundle.mlff_train_bundle_id),
+        attempt_folder_name="attempt_001",
+        resource=profile.model_dump(mode="json"),
+        relative_source_bundle_path="bundle.json",
+    )
+    backend = LocalBackend(record, attempt_dir, lambda: None)
+
+    class DelayedSupervisor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            def write_heartbeat() -> None:
+                time.sleep(0.05)
+                (attempt_dir / ".local-heartbeat").write_text(
+                    "alive\n", encoding="utf-8"
+                )
+
+            threading.Thread(target=write_heartbeat, daemon=True).start()
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "temper.job_management.local.subprocess.Popen", DelayedSupervisor
+    )
+    backend.submit()
+    assert backend.status() == "running"
