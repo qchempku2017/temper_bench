@@ -16,7 +16,26 @@ from temper.mlff.pipeline.training_adapters.base import BaseMLFFAdapter
 
 def mlff_adapter_factory(mlff_type: str) -> type[BaseMLFFAdapter]:
     """Return the adapter class registered for a supported MLFF
-    family."""
+    family.
+
+    Parameters
+    ----------
+    mlff_type : str
+        Registered MLFF family identifier or alias (for example,
+        ``"mace"``, ``"dpa4"``, ``"dpa4c"``, ``"mattersim"``,
+        ``"nep89"``, or ``"sevennet"``).
+
+    Returns
+    -------
+    type[BaseMLFFAdapter]
+        Concrete runtime adapter class registered under the name ``mlff_type``.
+
+    Raises
+    ------
+    ValueError
+        If ``mlff_type`` is not registered in
+        ``BaseMLFFAdapter.registry``.
+    """
     try:
         return BaseMLFFAdapter.registry[mlff_type]
     except KeyError as error:

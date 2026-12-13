@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from io import StringIO
 from pathlib import Path
 import logging
 import shlex
@@ -13,34 +12,13 @@ import os
 import subprocess
 import sys
 from typing import Any, ClassVar, TYPE_CHECKING, TypeVar
-from ruamel.yaml import YAML
 
-_Adapter = TypeVar("_Adapter", bound="BaseMLFFAdapter")
+AdapterT = TypeVar("AdapterT", bound="BaseMLFFAdapter")
 
 if TYPE_CHECKING:
     from temper.schemas.mlff_train_bundle import MLFFBundleFiles, MLFFTrainBundle
     from temper.schemas.mlff_spec import MLFFSpec
     from temper.schemas.train_unit import TrainingUnit
-
-
-def yaml_text(value: dict[str, Any]) -> str:
-    """Serialize one native package configuration as readable YAML.
-
-    Parameters
-    ----------
-    value : dict[str, Any]
-        Backend configuration containing YAML-serializable values.
-
-    Returns
-    -------
-    str
-        YAML text with block-style mappings, ready to write to a file.
-    """
-    yaml = YAML()
-    yaml.default_flow_style = False
-    stream = StringIO()
-    yaml.dump(value, stream)
-    return stream.getvalue()
 
 
 def command(*arguments: Any) -> str:
@@ -89,14 +67,18 @@ class BaseMLFFAdapter(ABC):
     root : Path
         Directory against which all paths in files are resolved.
     files : MLFFBundleFiles
-        Input paths, output locations, and label availability from the
-        bundle.
+        Packaged input paths and output locations. Label availability is recorded
+        on the training unit.
     registry : dict[str, type[BaseMLFFAdapter]]
         Adapter classes indexed by family names and optional aliases.
+    extra_retained_output_keys : tuple[str, ...]
+        Backend-specific entries in ``training_output_files`` appended to
+        the shared retained output keys on subclasses.
     retained_output_keys : tuple[str, ...]
-        Entries in training_output_files to download after a remote
-        attempt. Checkpoint and converted-dataset directories are
-        excluded.
+        Entries in ``training_output_files`` to download after a remote
+        attempt. Composed automatically from the shared base keys and
+        ``extra_retained_output_keys``; checkpoint and converted-dataset
+        directories are excluded.
     spec : MLFFSpec
         Model specification stored in bundle.
     training_unit : TrainingUnit
@@ -117,18 +99,34 @@ class BaseMLFFAdapter(ABC):
     """
 
     registry: ClassVar[dict[str, type[BaseMLFFAdapter]]] = {}
-    retained_output_keys: ClassVar[tuple[str, ...]] = (
+    _common_retained_output_keys: ClassVar[tuple[str, ...]] = (
+        "training_predictions",
         "trained_model",
         "training_log",
-        "adapted_config",
-        "learning_curve",
-        "resolved_config",
     )
+    extra_retained_output_keys: ClassVar[tuple[str, ...]] = ()
+    retained_output_keys: ClassVar[tuple[str, ...]] = (
+        _common_retained_output_keys
+    )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Compose class-level ``retained_output_keys`` for subclasses.
+
+        Parameters
+        ----------
+        **kwargs : Any
+            Keyword arguments forwarded to ``super().__init_subclass__``.
+        """
+        super().__init_subclass__(**kwargs)
+        cls.retained_output_keys = (
+            *cls._common_retained_output_keys,
+            *cls.extra_retained_output_keys,
+        )
 
     @classmethod
     def register(
         cls, name: str, alias: str | list[str] | None = None
-    ) -> Callable[[type[_Adapter]], type[_Adapter]]:
+    ) -> Callable[[type[AdapterT]], type[AdapterT]]:
         """Return a decorator that registers a runtime adapter.
 
         Parameters
@@ -140,16 +138,46 @@ class BaseMLFFAdapter(ABC):
 
         Returns
         -------
-        Callable
+        Callable[[type[AdapterT]], type[AdapterT]]
             Decorator that records and returns the supplied class
             unchanged.
-        """
 
-        def decorate(subclass: type[_Adapter]) -> type[_Adapter]:
-            cls.registry[name] = subclass
-            if alias is not None:
-                for key in ([alias] if isinstance(alias, str) else alias):
-                    cls.registry[key] = subclass
+        Raises
+        ------
+        ValueError
+            If a key is already registered to a different adapter class.
+        """
+        keys = [name]
+        if alias is not None:
+            keys.extend([alias] if isinstance(alias, str) else alias)
+
+        def decorate(subclass: type[AdapterT]) -> type[AdapterT]:
+            """Register ``subclass`` under the configured keys.
+
+            Parameters
+            ----------
+            subclass : type[AdapterT]
+                Concrete runtime adapter class to bind in ``cls.registry``.
+
+            Returns
+            -------
+            type[AdapterT]
+                ``subclass`` unchanged after registration.
+
+            Raises
+            ------
+            ValueError
+                If any key is already bound to a different adapter class.
+            """
+            for key in keys:
+                existing = cls.registry.get(key)
+                if existing is not None and existing is not subclass:
+                    raise ValueError(
+                        f"Adapter key {key!r} is already registered to"
+                        f" {existing.__name__}."
+                    )
+            for key in keys:
+                cls.registry[key] = subclass
             return subclass
 
         return decorate
@@ -165,12 +193,24 @@ class BaseMLFFAdapter(ABC):
 
     @property
     def spec(self) -> MLFFSpec:
-        """Return the nested MLFF specification."""
+        """Return the nested MLFF specification.
+
+        Returns
+        -------
+        MLFFSpec
+            Model specification stored in ``self.bundle.mlff_spec``.
+        """
         return self.bundle.mlff_spec
 
     @property
     def training_unit(self) -> TrainingUnit:
-        """Return the nested benchmark data unit."""
+        """Return the nested benchmark data unit.
+
+        Returns
+        -------
+        TrainingUnit
+            Dataset unit stored in ``self.bundle.training_unit``.
+        """
         return self.bundle.training_unit
 
     @property
@@ -181,17 +221,67 @@ class BaseMLFFAdapter(ABC):
         The path is relative to the bundle root. Only fine-tuning
         bundles have this entry; zero-shot evaluation uses
         files.pretrained_model instead.
+
+        Returns
+        -------
+        str
+            Bundle-relative path to the exported fine-tuned model.
+
+        Raises
+        ------
+        KeyError
+            If ``"trained_model"`` is absent from
+            ``self.files.training_output_files`` (for example, on a
+            zero-shot bundle).
         """
         return self.files.training_output_files["trained_model"]
 
     def input_path(self, key: str) -> str:
         """Return a recorded training input path, relative to the bundle
-        root."""
+        root.
+
+        Parameters
+        ----------
+        key : str
+            Entry name in ``self.files.training_input_files`` (such as
+            ``"train"``, ``"validation"``, ``"config"``, or
+            ``"script"``).
+
+        Returns
+        -------
+        str
+            Bundle-relative path string mapped to ``key``.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not present in
+            ``self.files.training_input_files``.
+        """
         return self.files.training_input_files[key]
 
     def output_path(self, key: str) -> str:
         """Return a recorded training output path, relative to the
-        bundle root."""
+        bundle root.
+
+        Parameters
+        ----------
+        key : str
+            Entry name in ``self.files.training_output_files`` (such as
+            ``"trained_model"``, ``"training_log"``, or
+            ``"native_outputs"``).
+
+        Returns
+        -------
+        str
+            Bundle-relative path string mapped to ``key``.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not present in
+            ``self.files.training_output_files``.
+        """
         return self.files.training_output_files[key]
 
     @abstractmethod
@@ -286,12 +376,28 @@ class BaseMLFFAdapter(ABC):
         """Prepare any host-specific model export required for
         evaluation.
 
-        Currently, only DPA models need this.
+        The pipeline runner calls this hook after training completes and
+        before ``run_evaluation`` builds the ASE calculator. Subclasses
+        whose backends require freezing or exporting a temporary
+        evaluation artifact (such as DeepMD adapters) override this
+        method and clean up the temporary file in
+        ``cleanup_evaluation``. The default implementation is a no-op
+        and returns ``None``.
         """
 
     def cleanup_evaluation(self) -> None:
         """Remove the temporary evaluation model, including after failed
-        runs."""
+        runs.
+
+        Deletes the file at ``self.root / self.files.evaluation_model``
+        when ``evaluation_model`` is configured and ignores missing
+        files.
+
+        Raises
+        ------
+        OSError
+            If an existing temporary evaluation model cannot be unlinked.
+        """
         if self.files.evaluation_model is not None:
             temporary = self.root / self.files.evaluation_model
             temporary.unlink(missing_ok=True)
@@ -305,6 +411,16 @@ class BaseMLFFAdapter(ABC):
         interpreter. Returns None on success; a failed command raises
         CalledProcessError. Backends with Python training APIs may
         override this method.
+
+        Raises
+        ------
+        KeyError
+            If the bundle has no ``"script"`` entry in
+            ``training_input_files``.
+        subprocess.CalledProcessError
+            If the native training script exits with a non-zero status.
+        OSError
+            If ``bash`` or the working directory cannot be launched.
         """
         subprocess.run(
             ["bash", self.input_path("script")],
