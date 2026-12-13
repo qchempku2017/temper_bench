@@ -8,20 +8,27 @@ from ase.io import read
 import numpy as np
 from numpy.typing import NDArray
 
-from temper.schemas.mlff_experiment_result import (
-    MLFFExperimentResult, MLFFEvaluationResult, MLFFEvaluationManifest, MLFFExperimentManifest,
-)
-from temper.schemas.mlff_train_bundle import MLFFTrainBundle
 from temper.results_loading.manifest_io import load_bundle_from_manifest
-from temper.utils.file_paths import resolve_path_in_bundle
+from temper.schemas.mlff_experiment_result import (
+    MLFFEvaluationManifest,
+    MLFFEvaluationResult,
+    MLFFExperimentManifest,
+    MLFFExperimentResult,
+)
 from temper.utils.file_hashing import file_sha256
+from temper.utils.file_paths import (
+    normalize_long_path,
+    resolve_path_in_bundle,
+)
 
 
 def load_results_from_manifest(
-    manifest: MLFFExperimentManifest, *,
-    base_dir: str | Path, require_finite: bool = True,
+    manifest: MLFFExperimentManifest,
+    *,
+    base_dir: str | Path,
+    require_finite: bool = True,
 ) -> MLFFExperimentResult:
-    """Load all completed evaluation_results without caching data in the manifest.
+    """Verify the original split and load the completed evaluations.
 
     Parameters
     ----------
@@ -32,49 +39,60 @@ def load_results_from_manifest(
         Directory containing the manifest's referenced experiment settings and
         predictions. Pass the parent of results.json. Expands ~ and resolves
         relative paths against the current working directory. Reference labels
-        are read from bundle.training_unit.root_path/domain/source_filename.
-        Packaging records an absolute original dataset root. Users must keep
-        the split datasets at that location, unchanged, for later analysis.
+        are read from the original split directory recorded in the bundle.
+        Keep all exported files there unchanged. Validation files are checked
+        even though the model produces no evaluation arrays for them.
     require_finite : bool, default True
         Reject NaN and infinity in predictions and labels.
 
     Returns
     -------
     MLFFExperimentResult
-        Independently loaded settings and scientific data, with package
-        versions from the experiment manifest. Each test exposes its description
-        and units through its manifest; NPZ files supply only numerical arrays.
-        All completed evaluation_results are loaded in manifest order. Pending and failed
-        evaluation_results remain described in the manifest but have no loaded result.
+        The supplied manifest, its referenced bundle and aligned scientific
+        data. Each test exposes its description and units through its
+        manifest; NPZ files supply only numerical arrays. All completed
+        evaluation_results are loaded in manifest order. Pending and failed
+        evaluation_results remain described in the manifest but have no loaded
+        result.
 
     Raises
     ------
     ValueError
-        If original datasets for completed evaluation_results are missing,
-        referenced files changed, or labels, units, shapes and frame order disagree.
+        If an original split file is missing, a referenced file has
+        changed, or labels, units, shapes and frame order disagree.
     OSError
         If a required file cannot be read.
     """
-    root = Path(base_dir).expanduser().resolve()
+    root = normalize_long_path(base_dir)
     bundle = load_bundle_from_manifest(manifest, root)
+    unit = bundle.training_unit
+    references: dict[str, Path] = {}
+    for name, expected in unit.dataset_sha256.items():
+        path = unit.resolve_local_dataset_path(name)
+        if file_sha256(path) != expected:
+            raise ValueError(f"Reference dataset checksum differs: {path}")
+        references[name] = path
     evaluation_results = tuple(
-        _load_test_result_from_manifest(
-            bundle, entry, root=root, require_finite=require_finite,
+        _load_evaluation_result_from_manifest(
+            references[entry.source_filename],
+            unit.has_stress(entry.source_filename),
+            entry,
+            root=root,
+            require_finite=require_finite,
         )
-        for entry in manifest.evaluation_manifests if entry.status == "completed"
+        for entry in manifest.evaluation_manifests
+        if entry.status == "completed"
     )
     return MLFFExperimentResult(
-        bundle=bundle, status=manifest.status, attempt_name=manifest.attempt_name,
-        training_status=manifest.training_status,
-        training_wall_time_seconds=manifest.training_wall_time_seconds,
+        manifest=manifest,
+        bundle=bundle,
         evaluation_results=evaluation_results,
-        file_sha256={entry.prediction_path: entry.prediction_sha256
-                     for entry in manifest.evaluation_manifests if entry.prediction_sha256 is not None},
-        package_versions=dict(manifest.package_versions),
     )
 
 
-def _verify_prediction_file(manifest: MLFFEvaluationManifest, root: Path) -> Path:
+def _verify_prediction_file(
+    manifest: MLFFEvaluationManifest, root: Path
+) -> Path:
     """Check a prediction file's checksum and return its resolved path.
 
     Parameters
@@ -111,24 +129,28 @@ def _verify_prediction_file(manifest: MLFFEvaluationManifest, root: Path) -> Pat
     return prediction_path
 
 
-def _load_test_result_from_manifest(
-    bundle: MLFFTrainBundle, manifest: MLFFEvaluationManifest,
-    *, root: Path, require_finite: bool,
+def _load_evaluation_result_from_manifest(
+    reference: Path,
+    has_stress: bool,
+    manifest: MLFFEvaluationManifest,
+    *,
+    root: Path,
+    require_finite: bool,
 ) -> MLFFEvaluationResult:
     """Load one test's predictions and original labels, checking alignment.
 
     Parameters
     ----------
-    bundle : MLFFTrainBundle
-        Packaged settings already checked against the experiment manifest by
-        load_bundle_from_manifest. Its files mapping must be populated.
-        Original labels are read from training_unit.root_path/domain using
-        manifest.source_filename; temporary execution inputs are not used.
+    reference : pathlib.Path
+        Original split file whose checksum has already been checked.
+    has_stress : bool
+        Whether the original file contains stress labels for every frame.
     manifest : MLFFEvaluationManifest
         Completed test supplied by load_results_from_manifest, with reference
         and prediction checksums, requested properties, units, and the
         prediction-file path.
-        The source filename must belong to the bundle's ordered test sets.
+        The manifest role selects the original training file or one of the
+        bundle's ordered test files.
     root : pathlib.Path
         Directory containing the prediction outputs, normally the parent of
         results.json. load_results_from_manifest supplies an absolute root;
@@ -146,7 +168,8 @@ def _load_test_result_from_manifest(
         and, when requested, stresses (n_frames, 3, 3) in eV/Angstrom^3.
         Atom offsets delimit each frame's forces, and frame indices preserve
         original dataset order. The result retains the supplied test manifest.
-        No files or input objects are modified, and loaded data are not cached.
+        No files or input objects are modified, and loaded data are not
+        cached.
 
     Raises
     ------
@@ -157,8 +180,6 @@ def _load_test_result_from_manifest(
         invalid. Also raised for nonfinite values when require_finite is True.
     OSError
         If a dataset or prediction file cannot be read.
-    AssertionError
-        If the caller supplies a bundle without a populated files mapping.
 
     Notes
     -----
@@ -166,20 +187,26 @@ def _load_test_result_from_manifest(
     bytes were used; alignment checks establish how predictions correspond to
     reference frames and atoms, without assessing their physical accuracy.
     """
-    reference = bundle.training_unit.resolve_local_dataset_path(manifest.source_filename)
-    if file_sha256(reference) != manifest.reference_sha256:
-        raise ValueError("Reference dataset checksum differs.")
-    files = bundle.files
-    assert files is not None
-    properties = ["energy", "forces"] + (["stress"] if bundle.training_unit.has_stress(manifest.source_filename) else [])
-    units = {"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3" if "stress" in properties else None}
-    if manifest.requested_properties != tuple(properties) or manifest.units != units:
-        raise ValueError("Prediction properties or units do not match the bundle.")
+    properties = ["energy", "forces"] + (["stress"] if has_stress else [])
+    units = {
+        "energy": "eV",
+        "forces": "eV/Angstrom",
+        "stress": "eV/Angstrom^3" if "stress" in properties else None,
+    }
+    if (
+        manifest.requested_properties != tuple(properties)
+        or manifest.units != units
+    ):
+        raise ValueError(
+            "Prediction properties or units do not match the bundle."
+        )
     frames = tuple(read(reference, index=":"))
     counts = np.asarray([len(atoms) for atoms in frames], dtype=np.int64)
     if not frames or np.any(counts <= 0):
         raise ValueError("Test data must contain nonempty structures.")
-    offsets = np.concatenate((np.array([0], dtype=np.int64), np.cumsum(counts)))
+    offsets = np.concatenate(
+        (np.array([0], dtype=np.int64), np.cumsum(counts))
+    )
     array_path = _verify_prediction_file(manifest, root)
     keys = {"energies", "forces", "atom_offsets", "frame_indices"}
     if "stress" in properties:
@@ -188,11 +215,17 @@ def _load_test_result_from_manifest(
         if set(saved.files) != keys:
             raise ValueError("Unexpected or missing prediction arrays.")
         arrays = {key: saved[key] for key in keys}
-    for key, expected in (("atom_offsets", offsets), ("frame_indices", np.arange(len(frames)))):
-        if arrays[key].dtype.kind not in "iu" or not np.array_equal(arrays[key], expected):
+    for key, expected in (
+        ("atom_offsets", offsets),
+        ("frame_indices", np.arange(len(frames))),
+    ):
+        if arrays[key].dtype.kind not in "iu" or not np.array_equal(
+            arrays[key], expected
+        ):
             raise ValueError(f"Invalid prediction {key} alignment.")
     shapes: dict[str, tuple[int, ...]] = {
-        "energies": (len(frames),), "forces": (int(offsets[-1]), 3)
+        "energies": (len(frames),),
+        "forces": (int(offsets[-1]), 3),
     }
     if "stress" in properties:
         shapes["stresses"] = (len(frames), 3, 3)
@@ -203,22 +236,49 @@ def _load_test_result_from_manifest(
         predictions[key] = np.asarray(arrays[key], dtype=np.float64)
     try:
         references = {
-            "energies": np.asarray([a.get_potential_energy() for a in frames], dtype=np.float64),
-            "forces": np.concatenate([a.get_forces(apply_constraint=False) for a in frames]),
+            "energies": np.asarray(
+                [frame.get_potential_energy() for frame in frames],
+                dtype=np.float64,
+            ),
+            "forces": np.asarray(
+                np.concatenate(
+                    [
+                        frame.get_forces(apply_constraint=False)
+                        for frame in frames
+                    ]
+                ),
+                dtype=np.float64,
+            ),
         }
         if "stress" in properties:
-            references["stresses"] = np.asarray([
-                a.get_stress(voigt=False, apply_constraint=False, include_ideal_gas=False)
-                for a in frames
-            ], dtype=np.float64)
+            references["stresses"] = np.asarray(
+                [
+                    frame.get_stress(
+                        voigt=False,
+                        apply_constraint=False,
+                        include_ideal_gas=False,
+                    )
+                    for frame in frames
+                ],
+                dtype=np.float64,
+            )
     except Exception as error:
-        raise ValueError("Reference dataset lacks required physical labels.") from error
+        raise ValueError(
+            "Reference dataset lacks required physical labels."
+        ) from error
     for key, values in references.items():
         if values.shape != shapes[key]:
             raise ValueError(f"Invalid reference {key} shape.")
-    if require_finite and any(not np.isfinite(a).all() for a in (*predictions.values(), *references.values())):
+    if require_finite and any(
+        not np.isfinite(array).all()
+        for array in (*predictions.values(), *references.values())
+    ):
         raise ValueError("Predictions or labels contain NaN or infinity.")
     return MLFFEvaluationResult(
-        manifest, frames, predictions, references, offsets,
+        manifest,
+        frames,
+        predictions,
+        references,
+        offsets,
         np.asarray(arrays["frame_indices"], dtype=np.int64),
     )
